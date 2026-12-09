@@ -49,6 +49,7 @@ import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
 import { skillInstallName, skillLinkStatus } from "../skills/install.js";
+import { runMute, runSlash } from "./mute.js";
 
 /**
  * Static top-level commands: scan / init / list / doctor / stats /
@@ -73,6 +74,10 @@ export const TOP_COMMANDS = [
   "logout",
   "defaults",
   "daemon",
+  "mute",
+  "unmute",
+  "muted",
+  "slash",
 ] as const;
 
 /** Warn when a registry id collides with a built-in command name. */
@@ -159,6 +164,14 @@ export interface InitOptions {
   linkSkills?: boolean;
   /** Install ~/.local/bin/mcp2cli shim at the end of init. Default true. */
   installBin?: boolean;
+  /**
+   * Mute raw MCP for converted servers at the end of init (disable entries in
+   * harness configs, reversible via `unmute`). Default false: on a TTY init
+   * asks (default No); `--yes` never implies mute.
+   */
+  mute?: boolean;
+  /** Install harness slash-command files (/mcp2cli-mute, /mcp2cli-unmute). Default true. */
+  slash?: boolean;
 }
 
 async function askYesNo(io: CliIo, question: string): Promise<boolean> {
@@ -365,6 +378,42 @@ export async function runInit(
   }
   if (merged.length > 0 && opts.installBin !== false) {
     installBinaryShim(ctx, io);
+  }
+
+  // Post-conversion harness integration. Slash-command files are additive and
+  // marker-guarded (never overwrite foreign files), so they install by
+  // default like skill linking; `--no-slash` opts out. Muting rewrites the
+  // user's harness configs, so it is explicit opt-in only: `--mute`, or a
+  // TTY prompt defaulting to No. `--yes` never implies mute.
+  if (merged.length > 0) {
+    if (opts.slash !== false) {
+      await runSlash(ctx, io, "install");
+    }
+    const muteAll = async (): Promise<void> => {
+      for (const server of merged) {
+        try {
+          await runMute(ctx, io, server.id);
+        } catch (error) {
+          err(io, `  mute ${server.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    };
+    if (opts.mute) {
+      await muteAll();
+    } else if (stdinIsTTY(io) && !opts.yes) {
+      const proceed = await askYesNo(
+        io,
+        `Also mute raw MCP for the ${merged.length} converted server(s) now? ` +
+          `This disables their entries in your harness config(s) (reversible with "mcp2cli unmute <server>")`,
+      );
+      if (proceed) {
+        await muteAll();
+      } else {
+        out(io, `Tip: mute anytime with "mcp2cli mute <server>" (or /mcp2cli-mute inside your harness).`);
+      }
+    } else {
+      out(io, `Tip: mute anytime with "mcp2cli mute <server>" (or /mcp2cli-mute inside your harness).`);
+    }
   }
   return merged.length > 0 ? 0 : 1;
 }

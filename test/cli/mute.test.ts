@@ -1,0 +1,365 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { main } from "../../src/cli/main.js";
+import type { CliIo } from "../../src/cli/io.js";
+import { registryPath } from "../../src/core/paths.js";
+import { saveRegistry } from "../../src/registry/registry.js";
+import type { FsContext, ServerDef } from "../../src/core/types.js";
+
+function makeCtx(): { ctx: FsContext; tmp: string } {
+  const tmp = mkdtempSync(join(tmpdir(), "mcp2cli-mute-test-"));
+  const home = join(tmp, "home");
+  const cwd = join(tmp, "work");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const ctx: FsContext = {
+    home,
+    cwd,
+    platform: process.platform,
+    env: {
+      ...process.env,
+      MCP2CLI_CONFIG_DIR: join(tmp, "config"),
+      MCP2CLI_CACHE_DIR: join(tmp, "cache"),
+    },
+  };
+  return { ctx, tmp };
+}
+
+function memIo(): CliIo & { outText(): string; errText(): string } {
+  let output = "";
+  let errorOutput = "";
+  return {
+    stdout: (text: string) => {
+      output += text;
+    },
+    stderr: (text: string) => {
+      errorOutput += text;
+    },
+    isTTY: false,
+    outText: () => output,
+    errText: () => errorOutput,
+  };
+}
+
+function seed(ctx: FsContext, server: ServerDef): void {
+  saveRegistry(ctx, { version: 1, servers: [server] });
+}
+
+function baseServer(overrides: Partial<ServerDef> = {}): ServerDef {
+  return {
+    id: "fixture",
+    name: "fixture",
+    transport: { kind: "stdio", command: "npx", args: [], env: {} },
+    enabled: true,
+    sourceRefs: [],
+    fingerprint: "test-seed",
+    ...overrides,
+  };
+}
+
+describe("mute/unmute (opencode disable-flag)", () => {
+  it("mutes via enabled=false and restores byte-identical when untouched", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".config", "opencode");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "opencode.json");
+    const original = `${JSON.stringify(
+      {
+        mcp: {
+          fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: true },
+          other: { type: "local", command: ["other"], enabled: true },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+
+    const ioMute = memIo();
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, ioMute)).toBe(0);
+    const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcp: Record<string, { enabled?: boolean }>;
+    };
+    expect(muted.mcp.fixture?.enabled).toBe(false);
+    expect(muted.mcp.other?.enabled).toBe(true);
+
+    const ioList = memIo();
+    expect(await main(["node", "mcp2cli", "muted"], ctx, ioList)).toBe(0);
+    expect(ioList.outText()).toContain("fixture");
+
+    const ioUnmute = memIo();
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, ioUnmute)).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("reports a natively disabled entry instead of failing to locate it", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".config", "opencode");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "opencode.json");
+    const original = `${JSON.stringify(
+      {
+        mcp: {
+          fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: false },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+
+    const ioMute = memIo();
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, ioMute)).toBe(0);
+    expect(ioMute.outText()).toContain("already disabled");
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+
+    // mcp2cli changed nothing, so it recorded no mute to undo.
+    const ioUnmute = memIo();
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, ioUnmute)).toBe(0);
+    expect(ioUnmute.outText()).toContain("not muted");
+  });
+
+  it("merges the entry back when the config was edited while muted", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".config", "opencode");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "opencode.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        mcp: { fixture: { type: "local", command: ["npx"], enabled: true } },
+      }),
+      "utf8",
+    );
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+
+    // User edits the config while muted: adds an unrelated top-level key.
+    const edited = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    edited.theme = "dark";
+    writeFileSync(cfgPath, JSON.stringify(edited), "utf8");
+
+    const io = memIo();
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, io)).toBe(0);
+    const restored = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      theme?: string;
+      mcp: Record<string, { enabled?: boolean }>;
+    };
+    expect(restored.mcp.fixture?.enabled).toBe(true);
+    expect(restored.theme).toBe("dark");
+  });
+});
+
+describe("mute/unmute (claude remove-entry + codex toml)", () => {
+  it("removes and restores a Claude mcpServers entry", async () => {
+    const { ctx } = makeCtx();
+    const cfgPath = join(ctx.home, ".claude.json");
+    const original = `${JSON.stringify(
+      {
+        mcpServers: {
+          fixture: { command: "npx", args: ["srv"] },
+          other: { command: "other" },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "claude-code", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(muted.mcpServers.fixture).toBeUndefined();
+    expect(muted.mcpServers.other).toEqual({ command: "other" });
+
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("toggles enabled=false in Codex TOML and restores bytes", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".codex");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.toml");
+    const original = '[mcp_servers.fixture]\ncommand = "npx"\nargs = []\n\n[mcp_servers.other]\ncommand = "other"\n';
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "codex", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const muted = readFileSync(cfgPath, "utf8");
+    expect(muted).toContain("enabled = false");
+    expect(muted).toContain('[mcp_servers.other]');
+
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("rejects muting a manual-only server", async () => {
+    const { ctx } = makeCtx();
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [
+          { harness: "manual", path: registryPath(ctx), key: "fixture", scope: "global" },
+        ],
+      }),
+    );
+    const io = memIo();
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, io)).toBe(1);
+    expect(io.errText()).toContain("no harness config entry to mute");
+  });
+});
+
+describe("mute/unmute (cursor remove-entry)", () => {
+  it("removes and restores a Cursor mcpServers entry byte-identically", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".cursor");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "mcp.json");
+    const original = `${JSON.stringify(
+      {
+        mcpServers: {
+          fixture: { command: "npx", args: ["srv"] },
+          other: { command: "other" },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "cursor", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+    );
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(muted.mcpServers.fixture).toBeUndefined();
+    expect(muted.mcpServers.other).toEqual({ command: "other" });
+
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+});
+
+describe("slash install/uninstall", () => {
+  it("writes claude/opencode commands and a cursor rule; uninstall removes them", async () => {
+    const { ctx } = makeCtx();
+    // Pin the OpenCode config base (APPDATA on win32, XDG_CONFIG_HOME
+    // otherwise) inside the fake home so the test is hermetic.
+    const xdgConfigHome = join(ctx.home, ".config");
+    const appData = join(ctx.home, "AppData", "Roaming");
+    ctx.env.XDG_CONFIG_HOME = xdgConfigHome;
+    ctx.env.APPDATA = appData;
+    const opencodeDir =
+      ctx.platform === "win32" ? join(appData, "opencode") : join(xdgConfigHome, "opencode");
+    mkdirSync(join(ctx.home, ".claude"), { recursive: true });
+    mkdirSync(opencodeDir, { recursive: true });
+    mkdirSync(join(ctx.home, ".cursor"), { recursive: true });
+
+    const io = memIo();
+    expect(await main(["node", "mcp2cli", "slash", "install"], ctx, io)).toBe(0);
+    const claudeMute = join(ctx.home, ".claude", "skills", "mcp2cli-mute", "SKILL.md");
+    const claudeUnmute = join(ctx.home, ".claude", "skills", "mcp2cli-unmute", "SKILL.md");
+    const opencodeMute = join(opencodeDir, "commands", "mcp2cli-mute.md");
+    const opencodeUnmute = join(opencodeDir, "commands", "mcp2cli-unmute.md");
+    const cursorMute = join(ctx.home, ".cursor", "commands", "mcp2cli-mute.md");
+    const cursorRule = join(ctx.home, ".cursor", "rules", "mcp2cli.mdc");
+    const claudeMuteText = readFileSync(claudeMute, "utf8");
+    expect(claudeMuteText).toContain("mcp2cli mute <server>");
+    expect(claudeMuteText).toContain("disable-model-invocation: true");
+    expect(claudeMuteText).toContain("Bash(mcp2cli mute *)");
+    expect(existsSync(claudeUnmute)).toBe(true);
+    const opencodeMuteText = readFileSync(opencodeMute, "utf8");
+    expect(opencodeMuteText).toContain("description:");
+    expect(opencodeMuteText).not.toContain("argument-hint");
+    expect(opencodeMuteText).not.toContain("disable-model-invocation");
+    expect(existsSync(opencodeUnmute)).toBe(true);
+    expect(readFileSync(cursorMute, "utf8")).toContain("mcp2cli mute <server>");
+    expect(readFileSync(cursorRule, "utf8")).toContain("alwaysApply: true");
+    // Legacy locations are uninstall-only: install must not create them.
+    expect(existsSync(join(ctx.home, ".claude", "commands", "mcp2cli-mute.md"))).toBe(false);
+    expect(existsSync(join(opencodeDir, "command", "mcp2cli-mute.md"))).toBe(false);
+
+    const ioOff = memIo();
+    expect(await main(["node", "mcp2cli", "slash", "uninstall"], ctx, ioOff)).toBe(0);
+    expect(existsSync(claudeMute)).toBe(false);
+    expect(existsSync(claudeUnmute)).toBe(false);
+    expect(existsSync(opencodeMute)).toBe(false);
+    expect(existsSync(opencodeUnmute)).toBe(false);
+    expect(existsSync(cursorMute)).toBe(false);
+    expect(existsSync(cursorRule)).toBe(false);
+  });
+
+  it("never overwrites a foreign slash-command file", async () => {
+    const { ctx } = makeCtx();
+    const skillDir = join(ctx.home, ".claude", "skills", "mcp2cli-mute");
+    mkdirSync(skillDir, { recursive: true });
+    const foreign = join(skillDir, "SKILL.md");
+    writeFileSync(foreign, "mine\n", "utf8");
+
+    const io = memIo();
+    expect(await main(["node", "mcp2cli", "slash", "install"], ctx, io)).toBe(0);
+    expect(readFileSync(foreign, "utf8")).toBe("mine\n");
+    expect(io.errText()).toContain("skipped");
+
+    expect(await main(["node", "mcp2cli", "slash", "uninstall"], ctx, memIo())).toBe(0);
+    expect(readFileSync(foreign, "utf8")).toBe("mine\n");
+  });
+
+  it("uninstall removes legacy generated locations", async () => {
+    const { ctx } = makeCtx();
+    const xdgConfigHome = join(ctx.home, ".config");
+    const appData = join(ctx.home, "AppData", "Roaming");
+    ctx.env.XDG_CONFIG_HOME = xdgConfigHome;
+    ctx.env.APPDATA = appData;
+    const opencodeDir =
+      ctx.platform === "win32" ? join(appData, "opencode") : join(xdgConfigHome, "opencode");
+    const marker = "<!-- generated by mcp2cli slash install -->\n";
+    const legacyClaude = join(ctx.home, ".claude", "commands", "mcp2cli-mute.md");
+    const legacyOpencode = join(opencodeDir, "command", "mcp2cli-mute.md");
+    mkdirSync(join(ctx.home, ".claude", "commands"), { recursive: true });
+    mkdirSync(join(opencodeDir, "command"), { recursive: true });
+    writeFileSync(legacyClaude, marker, "utf8");
+    writeFileSync(legacyOpencode, marker, "utf8");
+
+    expect(await main(["node", "mcp2cli", "slash", "uninstall"], ctx, memIo())).toBe(0);
+    expect(existsSync(legacyClaude)).toBe(false);
+    expect(existsSync(legacyOpencode)).toBe(false);
+  });
+});

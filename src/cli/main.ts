@@ -23,6 +23,7 @@ import {
   runStats,
   runUpdate,
 } from "./commands.js";
+import { runMute, runMuted, runSlash, runUnmute } from "./mute.js";
 import { CliError, defaultIo, err } from "./io.js";
 import type { CliIo } from "./io.js";
 import { runServerLevel, runToolCall } from "./toolcall.js";
@@ -83,11 +84,15 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .option("--yes", "Probe project-scope stdio servers without prompting")
     .option("--no-link-skills", "Do not link generated skills into harness skill dirs (~/.agents/skills etc)")
     .option("--no-install-bin", "Do not install the ~/.local/bin/mcp2cli shim")
-    .action(async (options: { yes?: boolean; linkSkills?: boolean; installBin?: boolean }) => {
+    .option("--mute", "Also mute raw MCP for converted servers (disable entries in harness configs; reversible)")
+    .option("--no-slash", "Do not install /mcp2cli-mute and /mcp2cli-unmute slash-command files")
+    .action(async (options: { yes?: boolean; linkSkills?: boolean; installBin?: boolean; mute?: boolean; slash?: boolean }) => {
       programExitCode = await runInit(ctx, io, {
         yes: options.yes,
         linkSkills: options.linkSkills,
         installBin: options.installBin,
+        mute: options.mute,
+        slash: options.slash,
       });
     });
 
@@ -283,6 +288,37 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .argument("[action]", "status | stop | restart")
     .action(async (action?: string) => {
       programExitCode = await runDaemon(ctx, io, action ?? "status");
+    });
+
+  program
+    .command("mute")
+    .description("Disable a server's raw MCP entry in harness configs (reversible, originals backed up). The mcp2cli CLI + skill keep working.")
+    .argument("<server>", "Server id")
+    .action(async (server: string) => {
+      programExitCode = await runMute(ctx, io, server);
+    });
+
+  program
+    .command("unmute")
+    .description("Restore a muted server's raw MCP entry in harness configs")
+    .argument("<server>", "Server id")
+    .action(async (server: string) => {
+      programExitCode = await runUnmute(ctx, io, server);
+    });
+
+  program
+    .command("muted")
+    .description("List servers whose raw MCP entry is currently muted")
+    .action(async () => {
+      programExitCode = await runMuted(ctx, io);
+    });
+
+  program
+    .command("slash")
+    .description("Install/uninstall harness slash commands (/mcp2cli-mute, /mcp2cli-unmute) that drive mute/unmute")
+    .argument("[action]", "install | uninstall (default: install)")
+    .action(async (action?: string) => {
+      programExitCode = await runSlash(ctx, io, action ?? "install");
     });
 
   return program;
