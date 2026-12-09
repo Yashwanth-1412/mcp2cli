@@ -50,13 +50,15 @@ phone home, and contains no telemetry.
 
 ### Secrets handling
 
-- **Registry storage.** `registry.json` stores the normalized transport for
-  each imported server, including environment and header values copied from
-  the source config. It is written atomically with mode `0600` inside a `0700`
-  directory on POSIX.
+- **Registry storage.** `registry.json` stores source references for
+  harness-imported servers: env and header values are resolved from the
+  source config at execution time, never copied into the registry (keys are
+  preserved as placeholders). Servers added manually (`mcp2cli add`, the
+  only `manual` sourceRefs) store their transport in the registry file. It
+  is written atomically with mode `0600` inside a `0700` directory on POSIX.
 - **Not encrypted.** The registry is plain JSON, not an encrypted vault. If
-  your source config embeds a literal token, the registry holds the same
-  literal; if the config references a secret manager or environment variable,
+  you `add` a server with a literal token, the registry holds the same
+  literal; if a config references a secret manager or environment variable,
   that reference is preserved. Protect the registry with OS-level file
   permissions and full-disk encryption, and prefer secret-manager references
   over inline secrets.
