@@ -255,6 +255,7 @@ function normalizeServer(value: unknown): ServerDef | undefined {
       typeof value.fingerprint === "string" && value.fingerprint
         ? value.fingerprint
         : fingerprint(transport),
+    ...(value.oauth === true ? { oauth: true as const } : {}),
   };
 }
 

@@ -1059,17 +1059,20 @@ export function oauthEnabledFromEnv(env: Record<string, string | undefined>): bo
  * Shared header resolver used by both backends (DirectSpawn `auth` hook and
  * the daemon's http transport): one provider per server URL, tokens resolved
  * fresh per operation (cached -> refresh -> interactive login, see
- * {@link getAuthorizationHeader}). Returns undefined when OAuth is disabled
- * in ctx.env, so callers can omit the hook entirely. Stdio servers never
- * trigger discovery/login.
+ * {@link getAuthorizationHeader}). Always returns a resolver; the resolver
+ * self-gates per server: stdio servers never trigger discovery/login, and
+ * http servers only resolve a Bearer token when OAuth is enabled globally
+ * in ctx.env or opted in per server (`server.oauth === true`). Otherwise it
+ * returns {} without any network or login attempt.
  */
 export function createOAuthHeaderResolver(
   ctx: FsContext,
-): ((server: ServerDef) => Promise<Record<string, string>>) | undefined {
-  if (!oauthEnabledFromEnv(ctx.env)) return undefined;
+): (server: ServerDef) => Promise<Record<string, string>> {
+  const envEnabled = oauthEnabledFromEnv(ctx.env);
   const providers = new Map<string, McpOAuthProvider>();
   return async (server: ServerDef): Promise<Record<string, string>> => {
     if (server.transport.kind !== "http") return {};
+    if (!envEnabled && server.oauth !== true) return {};
     const url = server.transport.url;
     let provider = providers.get(url);
     if (!provider) {
