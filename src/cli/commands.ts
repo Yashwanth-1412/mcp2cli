@@ -157,17 +157,26 @@ async function askYesNo(io: CliIo, question: string): Promise<boolean> {
  * Persist one converted server: registry upsert, schema cache, and generated
  * skills (canonical store plus the `<cwd>/.agents` copy). Shared by `init`
  * (per discovered server) and `add` (per manually defined server).
+ *
+ * When `opts.registry` is provided the def is upserted into that in-memory
+ * registry WITHOUT saving — the caller saves once after converting all
+ * servers. Otherwise (the `add` path) the registry is loaded, updated and
+ * saved immediately, preserving the old behavior.
  */
 export function convertAndStore(
   ctx: FsContext,
   _io: CliIo,
   def: ServerDef,
   tools: ToolDef[],
-  opts: { linkSkills?: boolean } = {},
+  opts: { linkSkills?: boolean; registry?: Registry } = {},
 ): WrittenSkill {
-  const registry = loadRegistry(ctx);
-  upsertServer(registry, def);
-  saveRegistry(ctx, registry);
+  if (opts.registry) {
+    upsertServer(opts.registry, def);
+  } else {
+    const registry = loadRegistry(ctx);
+    upsertServer(registry, def);
+    saveRegistry(ctx, registry);
+  }
   saveSchemaCache(ctx, def.id, tools);
   return writeSkillFiles(ctx, def, tools, { linkSkills: opts.linkSkills });
 }
@@ -181,13 +190,16 @@ export async function runInit(
   printDiscovered(io, discovered);
   if (discovered.length === 0) return 1;
 
+  // Disabled-in-harness entries are never probed.
+  const disabledSkipped = discovered.filter((server) => !server.enabled);
+  let eligible = discovered.filter((server) => server.enabled);
+
   // SAFETY: project-scope stdio servers execute local commands — probe them
   // only with explicit consent.
-  const projectStdio = discovered.filter(
+  const projectStdio = eligible.filter(
     (server) => server.source.scope === "project" && server.transport.kind === "stdio",
   );
-  let skipped: DiscoveredWithFile[] = [];
-  let eligible = discovered;
+  let skipped: DiscoveredWithFile[] = [...disabledSkipped];
   if (projectStdio.length > 0 && !opts.yes) {
     const proceed = stdinIsTTY(io)
       ? await askYesNo(
@@ -196,8 +208,8 @@ export async function runInit(
         )
       : false;
     if (!proceed) {
-      skipped = projectStdio;
-      eligible = discovered.filter((server) => !projectStdio.includes(server));
+      skipped = [...disabledSkipped, ...projectStdio];
+      eligible = eligible.filter((server) => !projectStdio.includes(server));
       if (!stdinIsTTY(io)) {
         out(
           io,
@@ -210,31 +222,58 @@ export async function runInit(
     }
   }
 
+  // Dedupe BEFORE probing: one live probe per transport fingerprint. The
+  // representative carries the real fingerprint so tools map back onto the
+  // merged def; a failed probe fails its whole fingerprint group.
+  const representatives = new Map<string, DiscoveredServer>();
+  for (const server of eligible) {
+    const hash = fingerprint(server.transport);
+    if (!representatives.has(hash)) representatives.set(hash, server);
+  }
+  const reps = [...representatives.values()];
   const probed: { server: DiscoveredServer; tools: Awaited<ReturnType<ExecutionBackend["listTools"]>> }[] = [];
   const failed: { server: DiscoveredServer; error: string }[] = [];
-  for (const server of eligible) {
-    const backend = createBackend(ctx, server);
-    try {
-      const tools = await backend.listTools(
-        expandedResolvedServer(ctx, {
-          id: server.name,
-          name: server.name,
-          transport: server.transport,
-          enabled: server.enabled,
-          daemon: server.daemon,
-          sourceRefs: [server.source],
-          fingerprint: "",
-        }),
-      );
-      probed.push({ server, tools });
-    } catch (error) {
-      failed.push({ server, error: shortError(error) });
-    } finally {
-      await backend.dispose();
+  const failedFingerprints = new Set<string>();
+  // Bounded probe concurrency (4 at a time), preserving representative order.
+  for (let i = 0; i < reps.length; i += 4) {
+    const chunk = reps.slice(i, i + 4);
+    const results = await Promise.all(
+      chunk.map(async (server) => {
+        const backend = createBackend(ctx, server);
+        try {
+          const tools = await backend.listTools(
+            expandedResolvedServer(ctx, {
+              id: server.name,
+              name: server.name,
+              transport: server.transport,
+              enabled: server.enabled,
+              daemon: server.daemon,
+              sourceRefs: [server.source],
+              fingerprint: fingerprint(server.transport),
+            }),
+          );
+          return { server, tools, error: undefined as string | undefined };
+        } catch (error) {
+          return { server, tools: undefined, error: shortError(error) };
+        } finally {
+          await backend.dispose();
+        }
+      }),
+    );
+    for (const result of results) {
+      if (result.error !== undefined || result.tools === undefined) {
+        failed.push({ server: result.server, error: result.error ?? "unknown error" });
+        failedFingerprints.add(fingerprint(result.server.transport));
+      } else {
+        probed.push({ server: result.server, tools: result.tools });
+      }
     }
   }
 
-  const merged = mergeDiscovered(probed.map((entry) => entry.server));
+  const convertible = eligible.filter(
+    (server) => !failedFingerprints.has(fingerprint(server.transport)),
+  );
+  const merged = mergeDiscovered(convertible);
   const toolsByFingerprint = new Map<string, typeof probed[number]["tools"]>();
   for (const entry of probed) {
     toolsByFingerprint.set(fingerprint(entry.server.transport), entry.tools);
@@ -249,7 +288,9 @@ export async function runInit(
   const linkResults: WrittenSkill[] = [];
   for (const server of merged) {
     const tools = toolsByFingerprint.get(server.fingerprint) ?? [];
-    linkResults.push(convertAndStore(ctx, io, server, tools, { linkSkills: opts.linkSkills }));
+    linkResults.push(
+      convertAndStore(ctx, io, server, tools, { linkSkills: opts.linkSkills, registry }),
+    );
   }
 
   for (const warning of reservedNameWarnings(registry)) {
@@ -265,7 +306,12 @@ export async function runInit(
     err(io, `  failed: ${entry.server.name} — ${entry.error}`);
   }
   for (const server of skipped) {
-    out(io, `  skipped: ${server.name} (project-scope stdio, no --yes)`);
+    out(
+      io,
+      server.enabled
+        ? `  skipped: ${server.name} (project-scope stdio, no --yes)`
+        : `  skipped: ${server.name} (disabled in harness config)`,
+    );
   }
   const linkedCount = linkResults.reduce((n, r) => n + r.linked.length, 0);
   if (linkedCount > 0) {
@@ -645,6 +691,31 @@ export async function runList(ctx: FsContext, io: CliIo): Promise<number> {
 
 export interface DoctorOptions {
   offline?: boolean;
+  json?: boolean;
+}
+
+export type DoctorServerStatus = "ok" | "missing-cache" | "stale" | "unreachable";
+
+export interface DoctorServerResult {
+  id: string;
+  status: DoctorServerStatus;
+  backend: string;
+  detail: string;
+}
+
+export interface DoctorCdpResult {
+  server: string;
+  found: boolean;
+  port?: number;
+  reachable?: boolean;
+  ageMs?: number;
+  path?: string;
+}
+
+export interface DoctorDuplicateResult {
+  server: string;
+  pids: number[];
+  needles: string[];
 }
 
 export async function runDoctor(
@@ -661,64 +732,105 @@ export async function runDoctor(
   for (const warning of reservedNameWarnings(registry)) {
     err(io, warning);
   }
-  const rows: string[][] = [];
-  for (const server of servers) {
-    const cache = loadSchemaCache(ctx, server.id);
-    const kind = backendKind(ctx, server);
-    if (opts.offline) {
-      rows.push([
-        server.id,
-        cache ? "ok" : "missing-cache",
-        kind,
-        cache
+
+  // --- collect structured results first -------------------------------------
+  const serverResults: DoctorServerResult[] = new Array(servers.length);
+  if (opts.offline) {
+    servers.forEach((server, index) => {
+      const cache = loadSchemaCache(ctx, server.id);
+      serverResults[index] = {
+        id: server.id,
+        status: cache ? "ok" : "missing-cache",
+        backend: backendKind(ctx, server),
+        detail: cache
           ? `offline; ${cache.tools.length} cached tool(s)`
           : "no schema cache; re-run online or use update",
-      ]);
-      continue;
+      };
+    });
+  } else {
+    // Bounded probe concurrency (4 at a time), preserving row order.
+    for (let i = 0; i < servers.length; i += 4) {
+      const chunk = servers.slice(i, i + 4);
+      const chunkResults = await Promise.all(
+        chunk.map(async (server): Promise<DoctorServerResult> => {
+          const kind = backendKind(ctx, server);
+          const backend = createBackend(ctx, server);
+          let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
+          try {
+            live = await backend.listTools(expandedResolvedServer(ctx, server));
+          } catch (error) {
+            return {
+              id: server.id,
+              status: "unreachable",
+              backend: kind,
+              detail: shortError(error),
+            };
+          } finally {
+            await backend.dispose();
+          }
+          const cache = loadSchemaCache(ctx, server.id);
+          if (!cache) {
+            return {
+              id: server.id,
+              status: "missing-cache",
+              backend: kind,
+              detail: `${live.length} live tool(s); run update`,
+            };
+          }
+          return schemaHash(live) === cache.schemaHash
+            ? {
+                id: server.id,
+                status: "ok",
+                backend: kind,
+                detail: `${live.length} tool(s), cache fresh`,
+              }
+            : {
+                id: server.id,
+                status: "stale",
+                backend: kind,
+                detail: `live differs from cache; run "mcp2cli update ${server.id}"`,
+              };
+        }),
+      );
+      for (let j = 0; j < chunkResults.length; j += 1) {
+        serverResults[i + j] = chunkResults[j]!;
+      }
     }
-    const backend = createBackend(ctx, server);
-    let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
-    try {
-      live = await backend.listTools(expandedResolvedServer(ctx, server));
-    } catch (error) {
-      rows.push([server.id, "unreachable", kind, shortError(error)]);
-      await backend.dispose();
-      continue;
-    }
-    await backend.dispose();
-    if (!cache) {
-      rows.push([server.id, "missing-cache", kind, `${live.length} live tool(s); run update`]);
-      continue;
-    }
-    rows.push(
-      schemaHash(live) === cache.schemaHash
-        ? [server.id, "ok", kind, `${live.length} tool(s), cache fresh`]
-        : [server.id, "stale", kind, `live differs from cache; run "mcp2cli update ${server.id}"`],
-    );
   }
-  io.stdout(`${formatTable(["server", "status", "backend", "detail"], rows)}\n`);
+
+  const skills: Record<string, string[]> = {};
   for (const server of servers) {
-    const linkedLabels = skillLinkStatus(ctx, server.id)
+    skills[server.id] = skillLinkStatus(ctx, server.id)
       .filter((state) => state.status === "linked")
       .map((state) => state.label);
-    if (linkedLabels.length > 0) {
-      out(io, `skills ${server.id}: linked (${linkedLabels.join(", ")})`);
-    } else {
-      err(
-        io,
-        `skills ${server.id}: not linked into any harness skill dir — run "mcp2cli update ${server.id}"`,
-      );
-    }
   }
+
   const daemon = await daemonPing(ctx);
-  if (daemon.running) {
-    out(
-      io,
-      `daemon: running pid=${daemon.pid} clients=${daemon.clients} idle_remaining=${formatDuration(daemon.idleRemainingMs)} socket=${daemon.socketPath}`,
-    );
-  } else {
-    out(io, `daemon: not running (socket ${daemon.socketPath})`);
-  }
+
+  // `ps` output is fetched ONCE per doctor run (lazily — only when a server
+  // needs duplicate detection) and parsed per needle set below.
+  let psStdout: string | null | undefined;
+  const matchingPids = async (needles: string[]): Promise<number[]> => {
+    if (psStdout === undefined) {
+      try {
+        const { stdout } = await promisify(execFile)("ps", ["-axo", "pid=,command="], {
+          timeout: 3000,
+        });
+        psStdout = stdout;
+      } catch {
+        psStdout = null;
+      }
+    }
+    if (psStdout === null) return [];
+    const pids = new Set<number>();
+    for (const needle of needles) {
+      for (const pid of parseProcessList(psStdout, needle)) pids.add(pid);
+    }
+    return [...pids];
+  };
+
+  const cdpByServer = new Map<string, DoctorCdpResult>();
+  const duplicatesByServer = new Map<string, DoctorDuplicateResult>();
   for (const server of servers) {
     const transportDesc =
       server.transport.kind === "stdio"
@@ -728,15 +840,17 @@ export async function runDoctor(
     if (/chrome|devtools|cdp|helium/.test(haystack)) {
       const cdp = findDevToolsActivePort(ctx);
       if (!cdp) {
-        err(
-          io,
-          `cdp ${server.id}: no DevToolsActivePort found under known browser profile dirs`,
-        );
+        cdpByServer.set(server.id, { server: server.id, found: false });
       } else {
         const reachable = await probeTcpPort(cdp.port);
-        const line = `cdp ${server.id}: DevToolsActivePort port=${cdp.port} age=${formatDuration(cdp.ageMs)} reachable=${reachable ? "yes" : "no"} (${cdp.path})`;
-        if (reachable) out(io, line);
-        else err(io, line);
+        cdpByServer.set(server.id, {
+          server: server.id,
+          found: true,
+          port: cdp.port,
+          reachable,
+          ageMs: cdp.ageMs,
+          path: cdp.path,
+        });
       }
     }
     if (process.platform !== "win32" && server.transport.kind === "stdio") {
@@ -747,18 +861,102 @@ export async function runDoctor(
         if (/chrome|devtools|cdp|helium/.test(haystack) && !needles.includes("chrome-devtools-mcp")) {
           needles.push("chrome-devtools-mcp");
         }
-        const pids = await listMatchingPids(needles);
+        const pids = await matchingPids(needles);
         if (pids.length >= 2) {
-          err(
-            io,
-            `duplicate-client risk: ${pids.length} processes match ${needles.map((n) => `"${n}"`).join(" or ")} (pids ${pids.join(", ")}); ` +
-              `the harness MCP client and mcp2cli (daemon/direct) may hold separate connections to the same server`,
-          );
+          duplicatesByServer.set(server.id, { server: server.id, pids, needles });
         }
       }
     }
   }
-  return 0;
+  const cdp = servers.flatMap((server) =>
+    cdpByServer.has(server.id) ? [cdpByServer.get(server.id)!] : [],
+  );
+  const duplicates = servers.flatMap((server) =>
+    duplicatesByServer.has(server.id) ? [duplicatesByServer.get(server.id)!] : [],
+  );
+
+  // --- output -----------------------------------------------------------------
+  if (opts.json) {
+    io.stdout(
+      `${JSON.stringify(
+        {
+          servers: serverResults,
+          daemon: daemon.running
+            ? {
+                running: true,
+                pid: daemon.pid,
+                socketPath: daemon.socketPath,
+                idleRemainingMs: daemon.idleRemainingMs,
+                clients: daemon.clients,
+                servers: daemon.servers,
+              }
+            : { running: false, socketPath: daemon.socketPath },
+          skills,
+          cdp,
+          duplicates,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stdout(
+      `${formatTable(
+        ["server", "status", "backend", "detail"],
+        serverResults.map((result) => [result.id, result.status, result.backend, result.detail]),
+      )}\n`,
+    );
+    for (const server of servers) {
+      const linkedLabels = skills[server.id] ?? [];
+      if (linkedLabels.length > 0) {
+        out(io, `skills ${server.id}: linked (${linkedLabels.join(", ")})`);
+      } else {
+        err(
+          io,
+          `skills ${server.id}: not linked into any harness skill dir — run "mcp2cli update ${server.id}"`,
+        );
+      }
+    }
+    if (daemon.running) {
+      out(
+        io,
+        `daemon: running pid=${daemon.pid} clients=${daemon.clients} idle_remaining=${formatDuration(daemon.idleRemainingMs)} socket=${daemon.socketPath}`,
+      );
+    } else {
+      out(io, `daemon: not running (socket ${daemon.socketPath})`);
+    }
+    for (const server of servers) {
+      const cdpEntry = cdpByServer.get(server.id);
+      if (cdpEntry) {
+        if (!cdpEntry.found) {
+          err(
+            io,
+            `cdp ${server.id}: no DevToolsActivePort found under known browser profile dirs`,
+          );
+        } else {
+          const line = `cdp ${server.id}: DevToolsActivePort port=${cdpEntry.port} age=${formatDuration(cdpEntry.ageMs ?? null)} reachable=${cdpEntry.reachable ? "yes" : "no"} (${cdpEntry.path})`;
+          if (cdpEntry.reachable) out(io, line);
+          else err(io, line);
+        }
+      }
+      const dup = duplicatesByServer.get(server.id);
+      if (dup) {
+        err(
+          io,
+          `duplicate-client risk: ${dup.pids.length} processes match ${dup.needles.map((n) => `"${n}"`).join(" or ")} (pids ${dup.pids.join(", ")}); ` +
+            `the harness MCP client and mcp2cli (daemon/direct) may hold separate connections to the same server`,
+        );
+      }
+    }
+  }
+
+  // Any non-ok server (missing-cache, stale, unreachable) fails the run, as
+  // does a DevTools port file that exists but is unreachable. A missing
+  // DevToolsActivePort file is a warning only.
+  const failed =
+    serverResults.some((result) => result.status !== "ok") ||
+    cdp.some((entry) => entry.found && entry.reachable === false);
+  return failed ? 1 : 0;
 }
 
 // --- stats ------------------------------------------------------------------
@@ -1074,21 +1272,6 @@ async function daemonPing(ctx: FsContext): Promise<DaemonStatusInfo> {
     servers: [],
     staleSocket: existsSync(socketPath),
   };
-}
-
-async function listMatchingPids(needles: string[]): Promise<number[]> {
-  try {
-    const { stdout } = await promisify(execFile)("ps", ["-axo", "pid=,command="], {
-      timeout: 3000,
-    });
-    const pids = new Set<number>();
-    for (const needle of needles) {
-      for (const pid of parseProcessList(stdout, needle)) pids.add(pid);
-    }
-    return [...pids];
-  } catch {
-    return [];
-  }
 }
 
 /** `mcp2cli daemon status|stop|restart` — control-plane for the shared daemon. */
