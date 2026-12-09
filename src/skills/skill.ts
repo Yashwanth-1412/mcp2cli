@@ -38,6 +38,43 @@ const ENUM_CHARS = 80;
 const ENUM_ITEMS = 8;
 
 /**
+ * mcp2cli invocation flags (names without `--`) that a server parameter may
+ * shadow. Mirrors `OUTPUT_OPTION_NAMES` in src/cli/toolargs.ts
+ * (fields/head/raw/pretty/text/format/max-bytes/timeout) plus the JSON-input
+ * flags `--req-json`/`--stdin`, which `parseToolArgs` also checks only after
+ * tool parameters — so a same-named server parameter wins in every case.
+ */
+const OUTPUT_OPTION_FLAGS = new Set([
+  "fields",
+  "head",
+  "raw",
+  "pretty",
+  "text",
+  "format",
+  "max-bytes",
+  "timeout",
+  "req-json",
+  "stdin",
+]);
+
+/** Lower-cased parameter names that hint at cursor-style pagination. */
+const PAGINATION_PARAM_NAMES = new Set([
+  "after",
+  "cursor",
+  "pagetoken",
+  "page_token",
+  "page-token",
+  "endcursor",
+  "end_cursor",
+  "end-cursor",
+  "nextcursor",
+  "next_cursor",
+  "next-cursor",
+  "continuationtoken",
+  "continuation_token",
+]);
+
+/**
  * Normalize untrusted server text into a single plain-text line.
  *
  * - removes fenced-code blocks' fence lines (content stays as prose)
@@ -78,6 +115,8 @@ export function sanitizeDescription(text: string | null | undefined): string {
 
 interface ParamRow {
   name: string;
+  /** Kebab-case CLI flag including leading `--` (from `ParamDef.flag`). */
+  flag: string;
   type: string;
   required: boolean;
   defaultValue: string;
@@ -157,7 +196,7 @@ function renderIndex(input: {
     "## Routing guidance",
     "",
     `- Canonical invocation: \`${binary} ${serverId} <tool> --flag value\`.`,
-    `- Inspect flags with \`${binary} ${serverId} <tool> --help\` before composing calls.`,
+    `- Tool references list exact flags for every parameter — compose calls from the reference (the Tools table lists each tool's required flags); do not run \`${binary} ${serverId} <tool> --help\` before your first call. Use --help only for a parameter not shown in the reference.`,
     "- Pass nested or unusual parameters with `--req-json '<json>'` (or `--stdin`).",
     "- Results are JSON on stdout: filter with `jq` before feeding another tool.",
   ];
@@ -220,6 +259,17 @@ function renderIndex(input: {
     recipes.push(`${binary} ${serverId} <tool> --req-json '{...}' | head -c 2000`);
   }
   lines.push("", "## Piping results", "", "```sh", ...recipes, "```", "");
+  const pagination = findPaginationHint(tools);
+  if (pagination) {
+    lines.push(
+      "Cursor pagination (template — adapt the cursor flag and response fields to the tool's reference):",
+      "",
+      "```sh",
+      ...paginationSnippet(binary, serverId, pagination),
+      "```",
+      "",
+    );
+  }
   if (byName.has("list_pages")) {
     lines.push(
       "Python pattern (parse JSON; never scrape text lines):",
@@ -249,12 +299,16 @@ function renderIndex(input: {
   if (tools.length === 0) {
     lines.push("_No tools reported by this server._", "");
   } else {
-    lines.push("| Tool | Summary |", "| --- | --- |");
+    lines.push("| Tool | Required flags | Summary |", "| --- | --- | --- |");
     for (const tool of tools) {
       const ref = referenceNames.get(tool.name)!;
       const toolDisplay = escapeCell(tool.name);
       const summary = summarize(tool);
-      lines.push(`| [\`${toolDisplay}\`](${ref}) | ${summary} |`);
+      const required = collectParams(tool)
+        .filter((param) => param.required)
+        .map((param) => param.flag);
+      const requiredFlags = required.length > 0 ? escapeCell(required.join(" ")) : "-";
+      lines.push(`| [\`${toolDisplay}\`](${ref}) | ${requiredFlags} | ${summary} |`);
     }
     lines.push("");
   }
@@ -278,26 +332,38 @@ function renderReference(tool: ToolDef, binary: string, serverId: string): strin
     lines.push("_No parameters._");
   } else {
     lines.push(
-      "| Name | Type | Required | Default | Enum choices |",
-      "| --- | --- | --- | --- | --- |",
+      "| Name | Flag | Type | Required | Default | Enum choices |",
+      "| --- | --- | --- | --- | --- | --- |",
     );
     for (const param of params) {
       lines.push(
-        `| \`${escapeCell(param.name)}\` | ${escapeCell(param.type)} | ` +
+        `| \`${escapeCell(param.name)}\` | \`${escapeCell(param.flag)}\` | ${escapeCell(param.type)} | ` +
           `${param.required ? "yes" : "no"} | ${escapeCell(param.defaultValue)} | ` +
           `${escapeCell(param.enumChoices)} |`,
       );
     }
   }
+
+  const exampleParams = selectExampleParams(params);
   lines.push(
     "",
     "## Example",
     "",
     "```sh",
-    exampleCommand(binary, serverId, tool, params),
+    exampleCommand(binary, serverId, tool, exampleParams),
     "```",
     "",
   );
+
+  const complexParam = exampleParams.find(isArrayOrObjectParam);
+  if (complexParam) {
+    lines.push(arrayOrObjectNote(complexParam), "");
+  }
+
+  const collisions = collidingOutputFlags(params);
+  if (collisions.length > 0) {
+    lines.push(collisionNote(tool, collisions), "");
+  }
 
   const outputFields = collectOutputFields(tool.outputSchema);
   if (outputFields.length > 0) {
@@ -322,12 +388,36 @@ function dummyForParamRow(param: ParamRow): string {
   const t = param.type.toLowerCase();
   if (t === "boolean") return "true";
   if (t === "integer" || t === "number") return "1";
+  // Arrays are accepted by the CLI as repeatable flags (`--flag a --flag b`),
+  // each occurrence contributing one element — so a single plain value is the
+  // runnable example form (see the note under the example for the JSON form).
   if (t.includes("array")) return "example";
-  if (t === "object" || t === "any" || t.includes("union")) return `'{"key":"value"}'`;
+  if (t === "object" || t === "any" || t.includes("union") || t.includes("json")) {
+    return `'{"key":"value"}'`;
+  }
+  if (n.includes("owner")) return "example-owner";
+  if (n.includes("repo")) return "example-repo";
   if (/url|uri/.test(n)) return "https://example.com";
   if (/path|file|dir/.test(n)) return "/tmp/example";
   if (/_id$|^id$/.test(n)) return "1";
+  if (/(page|size|limit|count)/.test(n)) return "1";
   return "example";
+}
+
+/**
+ * Parameters shown in the example command, in table order: ALL required
+ * parameters first (so the example is runnable as-is), then up to two optional
+ * parameters. Optional booleans with a default are skipped — a bare flag would
+ * only restate a value the server already defaults to.
+ */
+function selectExampleParams(params: ParamRow[]): ParamRow[] {
+  const required = params.filter((param) => param.required);
+  const optional = params.filter(
+    (param) =>
+      !param.required &&
+      !(param.type.toLowerCase() === "boolean" && param.defaultValue !== "-"),
+  );
+  return [...required, ...optional.slice(0, 2)];
 }
 
 function exampleCommand(
@@ -336,16 +426,117 @@ function exampleCommand(
   tool: ToolDef,
   params: ParamRow[],
 ): string {
-  const flag = (name: string): string =>
-    `--${name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/_/g, "-").toLowerCase()}`;
-  const parts = params
-    .slice(0, 3)
-    .map((p) =>
-      p.type.toLowerCase() === "boolean"
-        ? flag(p.name)
-        : `${flag(p.name)} ${dummyForParamRow(p)}`,
+  const parts = params.map((param) =>
+    param.type.toLowerCase() === "boolean"
+      ? inlineText(param.flag)
+      : `${inlineText(param.flag)} ${dummyForParamRow(param)}`,
+  );
+  return `${binary} ${serverId} ${inlineText(tool.name)}${parts.length > 0 ? ` ${parts.join(" ")}` : ""}`;
+}
+
+function isArrayOrObjectParam(param: ParamRow): boolean {
+  const t = param.type.toLowerCase();
+  return (
+    t.includes("array") || t.includes("object") || t.includes("json") || t === "union"
+  );
+}
+
+function arrayOrObjectNote(param: ParamRow): string {
+  const flag = inlineText(param.flag);
+  const name = inlineText(param.name);
+  if (param.type.toLowerCase().includes("array")) {
+    const jsonExample = `--req-json '${JSON.stringify({ [name]: ["example"] })}'`;
+    return (
+      `Note: array parameter \`${flag}\` values may be repeated (\`${flag} a ${flag} b\`) ` +
+      `or given as JSON via \`--req-json\` (e.g. \`${jsonExample}\`).`
     );
-  return `${binary} ${serverId} ${tool.name}${parts.length > 0 ? ` ${parts.join(" ")}` : ""}`;
+  }
+  return (
+    `Note: object parameter \`${flag}\` takes a JSON value (e.g. \`${flag} '{"key":"value"}'\`), ` +
+    `or pass the whole argument object via \`--req-json\`.`
+  );
+}
+
+/**
+ * Flags (without `--`) from this tool's parameters that shadow mcp2cli
+ * output/input options. Verified against `parseToolArgs` in
+ * src/cli/toolargs.ts: tool parameters are matched before output options (and
+ * before `--req-json`/`--stdin`), and `isOutputFlag` excludes shadowed names —
+ * so the server parameter wins and the same-named mcp2cli option is
+ * unavailable via that flag. The one alias is `--output-format`, accepted for
+ * the output `--format` option when no parameter claims `--output-format`.
+ */
+function collidingOutputFlags(params: ParamRow[]): string[] {
+  const found = new Set<string>();
+  for (const param of params) {
+    const name = param.flag.startsWith("--") ? param.flag.slice(2) : param.flag;
+    if (OUTPUT_OPTION_FLAGS.has(name)) found.add(name);
+  }
+  return [...found].sort(codepointCompare);
+}
+
+function collisionNote(tool: ToolDef, collisions: string[]): string {
+  const flagList = collisions.map((name) => `\`--${inlineText(name)}\``).join(", ");
+  let note =
+    `Note: ${flagList} here is a \`${inlineText(tool.name)}\` server parameter, ` +
+    `distinct from the mcp2cli option of the same name. ` +
+    `Server parameters take precedence over mcp2cli options of the same name, ` +
+    `so the same-named mcp2cli option is unavailable via that flag for this tool; ` +
+    `pass the server parameter as shown in the table and example.`;
+  if (collisions.includes("fields")) {
+    note +=
+      ` (For \`--fields\`, the mcp2cli output-shaping option projects/truncates output.)`;
+  }
+  if (collisions.includes("format")) {
+    note += ` Use \`--output-format\` for the mcp2cli output-format option.`;
+  }
+  return note;
+}
+
+interface PaginationHint {
+  toolName: string;
+  cursorFlag: string;
+}
+
+/**
+ * First tool (in sorted order) whose parameters or description hint at
+ * cursor pagination: a parameter named after/cursor/pageToken/endCursor/etc.
+ * (case-insensitive) or a sanitized description mentioning cursor/pagination.
+ */
+function findPaginationHint(tools: ToolDef[]): PaginationHint | undefined {
+  for (const tool of tools) {
+    const params = collectParams(tool);
+    const cursorParam = params.find((param) =>
+      PAGINATION_PARAM_NAMES.has(param.name.toLowerCase()),
+    );
+    if (cursorParam) {
+      return { toolName: inlineText(tool.name), cursorFlag: inlineText(cursorParam.flag) };
+    }
+    const description = sanitizeDescription(tool.description).toLowerCase();
+    if (description.includes("cursor") || description.includes("paginat")) {
+      return { toolName: inlineText(tool.name), cursorFlag: "--after" };
+    }
+  }
+  return undefined;
+}
+
+function paginationSnippet(binary: string, serverId: string, hint: PaginationHint): string[] {
+  const pageFile = "/tmp/mcp2cli-page.json";
+  const call = (cursorArg: string): string =>
+    `${binary} ${serverId} ${hint.toolName}${cursorArg} --format json | tee ${pageFile} | jq -r '.[].name // .'`;
+  return [
+    "# Template: adapt the cursor flag and response fields to the tool's reference.",
+    `CURSOR=""`,
+    "while :; do",
+    `  if [ -n "$CURSOR" ]; then`,
+    `    ${call(` ${hint.cursorFlag} "$CURSOR"`)}`,
+    "  else",
+    `    ${call("")}`,
+    "  fi",
+    `  CURSOR=$(jq -r '.endCursor // .nextCursor // empty' ${pageFile})`,
+    `  [ -z "$CURSOR" ] && break`,
+    "done",
+  ];
 }
 
 /**
@@ -367,14 +558,20 @@ function collectParams(tool: ToolDef): ParamRow[] {
     ...tool,
     inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : {},
   };
+  // Required parameters first (the ones an example call cannot omit), then
+  // alphabetical by schema name within each group.
   return compileToolParams(normalized)
     .map(paramToRow)
-    .sort((a, b) => codepointCompare(a.name, b.name));
+    .sort((a, b) => {
+      if (a.required !== b.required) return a.required ? -1 : 1;
+      return codepointCompare(a.name, b.name);
+    });
 }
 
 function paramToRow(param: ParamDef): ParamRow {
   return {
     name: param.name,
+    flag: param.flag,
     type: displayType(param.schema),
     required: param.required,
     defaultValue: formatDefault(param.default),

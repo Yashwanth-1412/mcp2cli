@@ -128,13 +128,13 @@ describe("renderSkill", () => {
     const ref = references.get("references/search_repos.md")!;
 
     expect(ref).toContain("_Server-provided description (untrusted):_ Search repositories");
-    expect(ref).toContain("| Name | Type | Required | Default | Enum choices |");
-    expect(ref).toContain("| `query` | string | yes | - | - |");
-    expect(ref).toContain("| `limit` | number | no | 10 | - |");
-    expect(ref).toContain("| `order` | string | no | - | asc, desc |");
+    expect(ref).toContain("| Name | Flag | Type | Required | Default | Enum choices |");
+    expect(ref).toContain("| `query` | `--query` | string | yes | - | - |");
+    expect(ref).toContain("| `limit` | `--limit` | number | no | 10 | - |");
+    expect(ref).toContain("| `order` | `--order` | string | no | - | asc, desc |");
 
     const deleteRef = references.get("references/delete_repo.md")!;
-    expect(deleteRef).toContain("| `repo` | string \\| null | yes | - | - |");
+    expect(deleteRef).toContain("| `repo` | `--repo` | string \\| null | yes | - | - |");
   });
 
   it("resolves $defs/$ref params and unwraps anyOf-Optional params to concrete types", () => {
@@ -165,12 +165,168 @@ describe("renderSkill", () => {
     const { references } = renderSkill(server, [refined]);
     const ref = references.get("references/refined_tool.md")!;
 
-    expect(ref).toContain("| `priority` | integer | yes | - | 1, 2, 3 |");
-    expect(ref).toContain("| `mode` | string | yes | - | fast, slow |");
+    expect(ref).toContain("| `priority` | `--priority` | integer | yes | - | 1, 2, 3 |");
+    expect(ref).toContain("| `mode` | `--mode` | string | yes | - | fast, slow |");
     // Optional[string]: concrete type (not `union`), and not required even
     // though the raw schema lists it in `required`.
-    expect(ref).toContain("| `note` | string | no | - | - |");
+    expect(ref).toContain("| `note` | `--note` | string | no | - | - |");
     expect(ref).not.toContain("union");
+  });
+
+  it("renders kebab-case flags from ParamDef.flag in the Flag column", () => {
+    const filterTool: ToolDef = {
+      name: "filter_tool",
+      description: "Filter things.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          field_filters: { type: "string" },
+          orderBy: { type: "string", enum: ["asc", "desc"] },
+        },
+      },
+    };
+
+    const { references } = renderSkill(server, [filterTool]);
+    const ref = references.get("references/filter_tool.md")!;
+
+    expect(ref).toContain("| `field_filters` | `--field-filters` |");
+    expect(ref).toContain("| `orderBy` | `--order-by` |");
+    // The example reuses the same compiled flags rather than re-deriving them.
+    const example = ref.slice(ref.indexOf("## Example"));
+    expect(example).toContain("--field-filters example");
+    expect(example).toContain("--order-by asc");
+  });
+
+  it("orders parameter rows required-first, then alphabetically within each group", () => {
+    const { references } = renderSkill(server, tools);
+    const ref = references.get("references/search_repos.md")!;
+
+    // Alphabetically limit < order < query, but query is required so it leads.
+    const queryAt = ref.indexOf("| `query` |");
+    const limitAt = ref.indexOf("| `limit` |");
+    const orderAt = ref.indexOf("| `order` |");
+    expect(queryAt).toBeGreaterThan(-1);
+    expect(queryAt).toBeLessThan(limitAt);
+    expect(limitAt).toBeLessThan(orderAt);
+  });
+
+  it("includes every required parameter in the example command", () => {
+    const { references } = renderSkill(server, tools);
+
+    const searchRef = references.get("references/search_repos.md")!;
+    const searchExample = searchRef.slice(searchRef.indexOf("## Example"));
+    expect(searchExample).toContain("--query example");
+    // Then up to two optional params in table order (limit, then order).
+    expect(searchExample).toContain("--limit 10");
+    expect(searchExample).toContain("--order asc");
+
+    // Both required owner/repo-style params appear, with owner/repo dummies.
+    const deleteRef = references.get("references/delete_repo.md")!;
+    const deleteExample = deleteRef.slice(deleteRef.indexOf("## Example"));
+    expect(deleteExample).toContain("--owner example-owner");
+    expect(deleteExample).toContain("--repo example-repo");
+  });
+
+  it("directs agents to compose calls from references instead of pre-inspecting --help", () => {
+    const { index } = renderSkill(server, tools);
+
+    expect(index).not.toContain("before composing calls");
+    expect(index).toContain("Tool references list exact flags for every parameter");
+    expect(index).toContain("compose calls from the reference");
+    expect(index).toContain("do not run `mcp2cli github <tool> --help` before your first call");
+    expect(index).toContain("only for a parameter not shown in the reference");
+    // The discovery block still documents --help as a fallback.
+    expect(index).toContain("mcp2cli github <tool> --help");
+    // The index table itself carries required flags, so no exploration is needed.
+    expect(index).toContain("| Tool | Required flags | Summary |");
+    expect(index).toContain("`delete_repo`](references/delete_repo.md) | --owner --repo |");
+    expect(index).toContain("`search_repos`](references/search_repos.md) | --query |");
+  });
+
+  it("notes when a server parameter flag collides with an mcp2cli option", () => {
+    const colliding: ToolDef = {
+      name: "list_things",
+      description: "List things, optionally selecting fields.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          fields: { type: "string" },
+          format: { type: "string" },
+        },
+      },
+    };
+
+    const { references } = renderSkill(server, [colliding, searchRepos]);
+    const ref = references.get("references/list_things.md")!;
+
+    // Server parameter wins over the same-named mcp2cli option (which would
+    // project/truncate output for --fields); --output-format is the alias
+    // for the output --format option.
+    expect(ref).toContain("`--fields`");
+    expect(ref).toContain("server parameter");
+    expect(ref).toContain("Server parameters take precedence");
+    expect(ref).toContain("projects/truncates output");
+    expect(ref).toContain("`--output-format`");
+
+    const plainRef = references.get("references/search_repos.md")!;
+    expect(plainRef).not.toContain("Server parameters take precedence");
+  });
+
+  it("notes repeatable-flag / JSON forms for array parameters in the example", () => {
+    const tagged: ToolDef = {
+      name: "tag_tool",
+      description: "Tag things.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tags: { type: "array", items: { type: "string" } },
+        },
+        required: ["tags"],
+      },
+    };
+
+    const { references } = renderSkill(server, [tagged]);
+    const ref = references.get("references/tag_tool.md")!;
+    const example = ref.slice(ref.indexOf("## Example"));
+
+    // Runnable form: a single plain value for the repeatable flag.
+    expect(example).toContain("--tags example");
+    expect(example).toContain("may be repeated (`--tags a --tags b`)");
+    expect(example).toContain("--req-json");
+    expect(example).toContain(`'{"tags":["example"]}'`);
+  });
+
+  it("adds a cursor-pagination template only when a tool hints at pagination", () => {
+    const plain = renderSkill(server, tools).index;
+    expect(plain).not.toContain("Cursor pagination (template");
+
+    const cursorTool: ToolDef = {
+      name: "list_items",
+      description: "List items page by page.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          after: { type: "string" },
+          limit: { type: "integer" },
+        },
+      },
+    };
+    const withCursor = renderSkill(server, [cursorTool]).index;
+    expect(withCursor).toContain("Cursor pagination (template");
+    expect(withCursor).toContain(`CURSOR=""`);
+    expect(withCursor).toContain("--after");
+    expect(withCursor).toContain(".endCursor");
+
+    // A description mentioning pagination also triggers the template, with
+    // the generic --after flag when no cursor parameter is declared.
+    const described: ToolDef = {
+      name: "fetch_rows",
+      description: "Fetch rows with cursor pagination support.",
+      inputSchema: { type: "object", properties: { q: { type: "string" } } },
+    };
+    const withDescription = renderSkill(server, [described]).index;
+    expect(withDescription).toContain("Cursor pagination (template");
+    expect(withDescription).toContain("--after");
   });
 
   it("adds jq output hints only when an output schema is present", () => {

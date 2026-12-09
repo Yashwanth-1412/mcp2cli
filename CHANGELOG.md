@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Generated skills now pinpoint exact flags so agents stop exploring via
+  `--help`: parameter tables carry the kebab Flag column (required-first
+  ordering), examples include all required params with runnable dummies,
+  output-option collisions are noted per tool, the index lists required
+  flags per tool, and a cursor-pagination template appears when a tool
+  paginates.
 - Muted Claude/Cursor servers with env/header secrets resolve credentials
   from the mute backup, so `mcp2cli <server> <tool>` keeps working while
   muted; mute backups are `0600` in a `0700` dir and harness config writes
