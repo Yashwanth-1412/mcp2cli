@@ -209,16 +209,20 @@ mcp2cli contains no telemetry path. `mcp2cli stats --reset` deletes the log.
 **Secret values stay out of output.** `scan` and `list` print transport
 summaries with credentials, query strings and secret-looking arguments
 redacted. Secret values are never written into generated skills, printed in
-help text, or recorded in stats. The registry does store the normalized
-transport definition so it can launch the same server; treat that file with the
-same care as the source config.
+help text, or recorded in stats. The registry stores source references for
+harness-imported servers — env and header values are resolved from the source
+config at execution time, never copied into the registry; manually added
+servers (`mcp2cli add`) store their transport in the registry file, so treat
+that file with the same care as the source config.
 
 **Registry permissions, honestly.** The registry is plain JSON, not an
 encrypted vault. On POSIX it is written atomically with mode `0600` inside a
-`0700` directory. If your source config embeds a literal token, the registry
-holds the same literal; if it references a secret manager or environment
-variable, that reference is preserved. Prefer secret-manager references over
-inline secrets where your harness supports them.
+`0700` directory. Harness-imported entries hold only source references, but a
+manually added server stores the transport you gave it — including any
+literal token. If a harness config references a secret manager or
+environment variable, that reference is preserved end to end. Prefer
+secret-manager references over inline secrets where your harness supports
+them.
 
 **Generated skills sanitize untrusted text.** Tool names and descriptions are
 server-controlled. The skill generator strips code fences, headings and links,

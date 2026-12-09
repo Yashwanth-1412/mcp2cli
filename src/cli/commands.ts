@@ -27,7 +27,7 @@ import {
 import { aggregate, readEvents, resetStats } from "../stats/stats.js";
 import { discoverServers, formatTable } from "./discover.js";
 import type { DiscoveredWithFile } from "./discover.js";
-import { serverWithExpandedEnv } from "./toolcall.js";
+import { expandedResolvedServer, resolveServerForExecution } from "../registry/resolve.js";
 import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { removeSkillFiles, writeSkillFiles } from "./skillwrite.js";
@@ -190,7 +190,8 @@ export async function runInit(
     for (const server of eligible) {
       try {
         const tools = await backend.listTools(
-          serverWithExpandedEnv(
+          expandedResolvedServer(
+            ctx,
             {
               id: server.name,
               name: server.name,
@@ -199,7 +200,6 @@ export async function runInit(
               sourceRefs: [server.source],
               fingerprint: "",
             },
-            ctx,
           ),
         );
         probed.push({ server, tools });
@@ -534,7 +534,7 @@ export async function runAdd(
   } else {
     const backend = createBackend(ctx);
     try {
-      tools = await backend.listTools(serverWithExpandedEnv(def, ctx));
+      tools = await backend.listTools(expandedResolvedServer(ctx, def));
     } catch (error) {
       err(io, `mcp2cli: cannot reach server "${id}": ${shortError(error)}`);
       return 1;
@@ -622,7 +622,7 @@ export async function runDoctor(
       }
       let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
       try {
-        live = await backend.listTools(serverWithExpandedEnv(server, ctx));
+        live = await backend.listTools(expandedResolvedServer(ctx, server));
       } catch (error) {
         rows.push([server.id, "unreachable", shortError(error)]);
         continue;
@@ -759,11 +759,23 @@ export async function runUpdate(
   }
   const backend = createBackend(ctx);
   let failures = 0;
+  let touched = false;
   try {
     for (const server of targets) {
+      // Resolve live values from the source config first; the resolved def
+      // is what gets probed and (on success) persisted back — saveRegistry
+      // re-redacts the values on write.
+      let resolved: ServerDef;
+      try {
+        resolved = resolveServerForExecution(ctx, server);
+      } catch (error) {
+        failures += 1;
+        err(io, `${server.id}: unreachable — ${shortError(error)}`);
+        continue;
+      }
       let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
       try {
-        live = await backend.listTools(serverWithExpandedEnv(server, ctx));
+        live = await backend.listTools(expandedResolvedServer(ctx, resolved));
       } catch (error) {
         failures += 1;
         err(io, `${server.id}: unreachable — ${shortError(error)}`);
@@ -772,15 +784,18 @@ export async function runUpdate(
       const previous = loadSchemaCache(ctx, server.id);
       if (previous && schemaHash(live) === previous.schemaHash) {
         out(io, `${server.id}: unchanged (${live.length} tool(s))`);
-        continue;
+      } else {
+        saveSchemaCache(ctx, server.id, live);
+        writeSkillFiles(ctx, resolved, live);
+        out(io, `${server.id}: updated (${live.length} tool(s))`);
       }
-      saveSchemaCache(ctx, server.id, live);
-      writeSkillFiles(ctx, server, live);
-      out(io, `${server.id}: updated (${live.length} tool(s))`);
+      upsertServer(registry, resolved);
+      touched = true;
     }
   } finally {
     await backend.dispose();
   }
+  if (touched) saveRegistry(ctx, registry);
   return failures === 0 ? 0 : 1;
 }
 

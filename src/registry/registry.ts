@@ -12,10 +12,17 @@ import type {
 
 /**
  * Normalized server store. The registry is local-only, versioned, and
- * written atomically (temp file + rename). Transport definitions carry the
- * env/header values from the source config; those values are part of the
- * fingerprint and must never be logged or printed.
+ * written atomically (temp file + rename).
+ *
+ * Import-by-reference: harness-imported servers persist only source
+ * references — every env/header value in the stored transport is replaced
+ * with SOURCE_REF_SENTINEL (keys preserved) and the live values are resolved
+ * from the source config at execution time (see registry/resolve.ts).
+ * Manually added servers (only `manual` sourceRefs) persist their transport
+ * verbatim in the 0600 file. Fingerprints are computed over the full
+ * transport and are never logged or printed.
  */
+export const SOURCE_REF_SENTINEL = "__mcp2cli_source_ref__";
 
 export interface Registry {
   version: 1;
@@ -290,16 +297,61 @@ export function loadRegistry(ctx: FsContext): Registry {
   }
 }
 
+/** A server whose transport must be resolved from its source config. */
+function isSourcedServer(server: ServerDef): boolean {
+  return server.sourceRefs.some((ref) => ref.harness !== "manual");
+}
+
+/** Replace every env/header value with the sentinel, preserving keys. */
+function redactTransport(transport: Transport): Transport {
+  if (transport.kind === "stdio") {
+    const env: Record<string, string> = {};
+    for (const key of Object.keys(transport.env)) env[key] = SOURCE_REF_SENTINEL;
+    const redacted: Transport = {
+      kind: "stdio",
+      command: transport.command,
+      args: [...transport.args],
+      env,
+    };
+    if (transport.cwd !== undefined) redacted.cwd = transport.cwd;
+    return redacted;
+  }
+  const headers: Record<string, string> = {};
+  for (const key of Object.keys(transport.headers)) headers[key] = SOURCE_REF_SENTINEL;
+  return { kind: "http", url: transport.url, headers };
+}
+
+function copyTransport(transport: Transport): Transport {
+  if (transport.kind === "stdio") {
+    const copy: Transport = {
+      kind: "stdio",
+      command: transport.command,
+      args: [...transport.args],
+      env: { ...transport.env },
+    };
+    if (transport.cwd !== undefined) copy.cwd = transport.cwd;
+    return copy;
+  }
+  return { kind: "http", url: transport.url, headers: { ...transport.headers } };
+}
+
 /** Write the registry via temp file + rename. */
 export function saveRegistry(ctx: FsContext, registry: Registry): void {
   const target = registryPath(ctx);
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
 
-  const payload = JSON.stringify(
-    { version: 1, servers: registry.servers },
-    null,
-    2,
-  );
+  // Deep-copy so callers keep their live objects; harness-imported servers
+  // persist only source references (values redacted), manual servers verbatim.
+  // Fingerprints are preserved as computed over the full transport.
+  const servers = registry.servers.map((server) => ({
+    ...server,
+    sourceRefs: server.sourceRefs.map((ref) => ({ ...ref })),
+    transport: isSourcedServer(server)
+      ? redactTransport(server.transport)
+      : copyTransport(server.transport),
+  }));
+
+  const payload = JSON.stringify({ version: 1, servers }, null, 2);
   const tmp = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
     .toString(36)
     .slice(2)}.tmp`;

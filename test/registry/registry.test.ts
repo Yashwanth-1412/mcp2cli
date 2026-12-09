@@ -1,8 +1,9 @@
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  SOURCE_REF_SENTINEL,
   fingerprint,
   getServer,
   loadRegistry,
@@ -105,5 +106,96 @@ describe("registry persistence", () => {
     mkdirSync(join(path, ".."), { recursive: true });
     writeFileSync(path, "{corrupt", "utf8");
     expect(loadRegistry(c).servers).toEqual([]);
+  });
+});
+
+describe("import-by-reference redaction", () => {
+  const sourcedId = (id: string): string => id;
+
+  function sourcedServer(): ReturnType<typeof mergeDiscovered>[number] {
+    const merged = mergeDiscovered([
+      disc(
+        "gh",
+        stdio({ TOKEN: "live-secret-value", PLAIN: "referenced" }),
+        "claude-code",
+        "/h/.claude.json",
+      ),
+    ]);
+    return merged[0]!;
+  }
+
+  it("redacts sourced env values on save but keeps keys and the sentinel", () => {
+    const c = regCtx();
+    const server = sourcedServer();
+    const originalFingerprint = server.fingerprint;
+    saveRegistry(c, { version: 1, servers: [server] });
+
+    const raw = readFileSync(registryPath(c), "utf8");
+    expect(raw).not.toContain("live-secret-value");
+    expect(raw).toContain(SOURCE_REF_SENTINEL);
+    expect(raw).toContain('"TOKEN"');
+
+    const loaded = loadRegistry(c);
+    expect(loaded.servers).toHaveLength(1);
+    const entry = getServer(loaded, sourcedId("gh"))!;
+    expect(entry.transport).toEqual({
+      kind: "stdio",
+      command: "npx",
+      args: ["srv"],
+      env: { TOKEN: SOURCE_REF_SENTINEL, PLAIN: SOURCE_REF_SENTINEL },
+    });
+    // Fingerprint stays as computed over the full transport.
+    expect(entry.fingerprint).toBe(originalFingerprint);
+  });
+
+  it("redacts sourced http header values on save", () => {
+    const c = regCtx();
+    const merged = mergeDiscovered([
+      disc(
+        "remote",
+        { kind: "http", url: "https://example.com/mcp", headers: { Authorization: "Bearer abc123" } },
+        "cursor",
+        "/h/.cursor/mcp.json",
+      ),
+    ]);
+    saveRegistry(c, { version: 1, servers: merged });
+
+    const raw = readFileSync(registryPath(c), "utf8");
+    expect(raw).not.toContain("abc123");
+    expect(raw).toContain(SOURCE_REF_SENTINEL);
+    expect(raw).toContain("https://example.com/mcp");
+
+    const entry = getServer(loadRegistry(c), "remote")!;
+    expect(entry.transport).toEqual({
+      kind: "http",
+      url: "https://example.com/mcp",
+      headers: { Authorization: SOURCE_REF_SENTINEL },
+    });
+  });
+
+  it("persists manual servers verbatim", () => {
+    const c = regCtx();
+    const manual = {
+      id: "mine",
+      name: "mine",
+      transport: stdio({ TOKEN: "my-literal-token" }),
+      enabled: true,
+      sourceRefs: [{ harness: "manual", path: registryPath(c), key: "mine", scope: "global" as const }],
+      fingerprint: fingerprint(stdio({ TOKEN: "my-literal-token" })),
+    };
+    saveRegistry(c, { version: 1, servers: [manual] });
+
+    const raw = readFileSync(registryPath(c), "utf8");
+    expect(raw).toContain("my-literal-token");
+
+    const entry = getServer(loadRegistry(c), "mine")!;
+    expect(entry.transport).toEqual(manual.transport);
+  });
+
+  it("does not mutate the caller's in-memory defs when redacting", () => {
+    const c = regCtx();
+    const server = sourcedServer();
+    saveRegistry(c, { version: 1, servers: [server] });
+    expect(server.transport).toEqual(stdio({ TOKEN: "live-secret-value", PLAIN: "referenced" }));
   });
 });

@@ -2,6 +2,7 @@ import { statsPath } from "../core/paths.js";
 import type { ExecutionBackend, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
 import { createBackend } from "./backend.js";
 import type { FsContext } from "../core/types.js";
+import { expandedResolvedServer } from "../registry/resolve.js";
 import {
   applyFields,
   applyHead,
@@ -59,7 +60,7 @@ export async function ensureSchemaCache(
   if (cached) return cached;
   const backend = createBackend(ctx);
   try {
-    const tools = await backend.listTools(serverWithExpandedEnv(server, ctx));
+    const tools = await backend.listTools(expandedResolvedServer(ctx, server));
     return saveSchemaCache(ctx, server.id, tools);
   } catch (error) {
     throw new CliError(
@@ -160,7 +161,7 @@ export async function runToolCall(
   }
 
   const backend = createBackend(ctx);
-  const expanded = serverWithExpandedEnv(server, ctx);
+  const expanded = expandedResolvedServer(ctx, server);
   const requestBytes = Buffer.byteLength(JSON.stringify(parsed.values), "utf8");
   const startedAt = Date.now();
   const finish = (responseBytes: number, truncated: boolean, ok: boolean, error?: string) =>
@@ -264,7 +265,7 @@ async function tryRefreshTools(
 ): Promise<SchemaCacheEntry | undefined> {
   const backend = createBackend(ctx);
   try {
-    const tools = await backend.listTools(serverWithExpandedEnv(server, ctx));
+    const tools = await backend.listTools(expandedResolvedServer(ctx, server));
     if (schemaHash(tools) === loadSchemaCache(ctx, server.id)?.schemaHash) {
       return loadSchemaCache(ctx, server.id);
     }
