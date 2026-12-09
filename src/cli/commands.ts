@@ -1,9 +1,9 @@
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { DirectSpawnBackend } from "../client/directSpawn.js";
+import { createBackend } from "./backend.js";
 import { skillsStoreDir, statsPath } from "../core/paths.js";
-import type { FsContext } from "../core/types.js";
+import type { ExecutionBackend, FsContext } from "../core/types.js";
 import type { DiscoveredServer } from "../core/types.js";
 import {
   fingerprint,
@@ -163,8 +163,8 @@ export async function runInit(
     }
   }
 
-  const backend = new DirectSpawnBackend();
-  const probed: { server: DiscoveredServer; tools: Awaited<ReturnType<DirectSpawnBackend["listTools"]>> }[] = [];
+  const backend = createBackend(ctx);
+  const probed: { server: DiscoveredServer; tools: Awaited<ReturnType<ExecutionBackend["listTools"]>> }[] = [];
   const failed: { server: DiscoveredServer; error: string }[] = [];
   try {
     for (const server of eligible) {
@@ -282,7 +282,7 @@ export async function runDoctor(
     err(io, warning);
   }
   const rows: string[][] = [];
-  const backend = new DirectSpawnBackend();
+  const backend = createBackend(ctx);
   try {
     for (const server of servers) {
       const cache = loadSchemaCache(ctx, server.id);
@@ -296,7 +296,7 @@ export async function runDoctor(
         ]);
         continue;
       }
-      let live: Awaited<ReturnType<DirectSpawnBackend["listTools"]>>;
+      let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
       try {
         live = await backend.listTools(serverWithExpandedEnv(server, ctx));
       } catch (error) {
@@ -433,11 +433,11 @@ export async function runUpdate(
     out(io, 'No converted servers yet. Run "mcp2cli init" first.');
     return 0;
   }
-  const backend = new DirectSpawnBackend();
+  const backend = createBackend(ctx);
   let failures = 0;
   try {
     for (const server of targets) {
-      let live: Awaited<ReturnType<DirectSpawnBackend["listTools"]>>;
+      let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
       try {
         live = await backend.listTools(serverWithExpandedEnv(server, ctx));
       } catch (error) {

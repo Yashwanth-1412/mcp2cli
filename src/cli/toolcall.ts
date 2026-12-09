@@ -1,6 +1,6 @@
-import { DirectSpawnBackend } from "../client/directSpawn.js";
 import { statsPath } from "../core/paths.js";
-import type { ServerDef, StatsEvent, ToolDef } from "../core/types.js";
+import type { ExecutionBackend, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
+import { createBackend } from "./backend.js";
 import type { FsContext } from "../core/types.js";
 import {
   applyFields,
@@ -57,7 +57,7 @@ export async function ensureSchemaCache(
 ): Promise<SchemaCacheEntry> {
   const cached = loadSchemaCache(ctx, server.id);
   if (cached) return cached;
-  const backend = new DirectSpawnBackend();
+  const backend = createBackend(ctx);
   try {
     const tools = await backend.listTools(serverWithExpandedEnv(server, ctx));
     return saveSchemaCache(ctx, server.id, tools);
@@ -159,7 +159,7 @@ export async function runToolCall(
     );
   }
 
-  const backend = new DirectSpawnBackend();
+  const backend = createBackend(ctx);
   const expanded = serverWithExpandedEnv(server, ctx);
   const requestBytes = Buffer.byteLength(JSON.stringify(parsed.values), "utf8");
   const startedAt = Date.now();
@@ -174,7 +174,7 @@ export async function runToolCall(
       ok,
       error,
     });
-  let raw: Awaited<ReturnType<DirectSpawnBackend["callTool"]>>;
+  let raw: Awaited<ReturnType<ExecutionBackend["callTool"]>>;
   try {
     raw = await backend.callTool(expanded, toolName, parsed.values);
   } catch (error) {
@@ -262,7 +262,7 @@ async function tryRefreshTools(
   ctx: FsContext,
   server: ServerDef,
 ): Promise<SchemaCacheEntry | undefined> {
-  const backend = new DirectSpawnBackend();
+  const backend = createBackend(ctx);
   try {
     const tools = await backend.listTools(serverWithExpandedEnv(server, ctx));
     if (schemaHash(tools) === loadSchemaCache(ctx, server.id)?.schemaHash) {
