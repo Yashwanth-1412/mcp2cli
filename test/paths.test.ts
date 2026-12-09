@@ -36,14 +36,15 @@ describe("paths", () => {
     expect(cacheDir(ctx)).toBe("/k");
   });
 
-  it("uses AppData on windows", () => {
+  it("uses AppData with backslashes on windows, on any host", () => {
     const ctx: FsContext = {
       ...base,
       platform: "win32",
       home: "C:\\Users\\tester",
       env: { APPDATA: "C:\\Users\\tester\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local" },
     };
-    expect(configDir(ctx)).toContain("mcp2cli");
-    expect(cacheDir(ctx)).toContain("mcp2cli");
+    expect(configDir(ctx)).toBe("C:\\Users\\tester\\AppData\\Roaming\\mcp2cli");
+    expect(cacheDir(ctx)).toBe("C:\\Users\\tester\\AppData\\Local\\mcp2cli\\cache");
+    expect(registryPath(ctx)).toBe("C:\\Users\\tester\\AppData\\Roaming\\mcp2cli\\registry.json");
   });
 });
