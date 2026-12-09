@@ -1,0 +1,235 @@
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  sendDaemonRequest,
+  startDaemon,
+  type DaemonHandle,
+} from "../../src/daemon/server.js";
+import { DaemonBackend } from "../../src/client/daemonBackend.js";
+import type { FsContext, ServerDef } from "../../src/core/types.js";
+
+const TIMEOUT = 60_000;
+
+const tempDirs: string[] = [];
+const handles: DaemonHandle[] = [];
+
+afterAll(async () => {
+  for (const handle of handles.splice(0)) {
+    await handle.close().catch(() => {});
+  }
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+async function makeTempCtx(): Promise<FsContext> {
+  const dir = await mkdtemp(join(tmpdir(), "mcp2cli-daemon-test-"));
+  tempDirs.push(dir);
+  return {
+    home: dir,
+    cwd: process.cwd(),
+    platform: process.platform,
+    env: { ...process.env, MCP2CLI_CACHE_DIR: join(dir, "cache") },
+  };
+}
+
+/** The shared fixture server, spawned per daemon-client connection. */
+function fixtureServer(fingerprint = "fixture-v1"): ServerDef {
+  return {
+    id: "fixture",
+    name: "fixture",
+    transport: {
+      kind: "stdio",
+      command: "npx",
+      args: ["tsx", "test/fixtures/server.ts"],
+      env: {},
+      cwd: process.cwd(),
+    },
+    enabled: true,
+    sourceRefs: [],
+    fingerprint,
+  };
+}
+
+function parseTextContent(result: { content: unknown[] }, index: number): unknown {
+  const block = result.content[index] as { text?: string };
+  return JSON.parse(block.text ?? "");
+}
+
+describe("daemon protocol over a shared in-process daemon", () => {
+  let ctx: FsContext;
+  let handle: DaemonHandle;
+  let backend: DaemonBackend;
+
+  beforeAll(async () => {
+    ctx = await makeTempCtx();
+    handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+  }, TIMEOUT);
+
+  afterAll(async () => {
+    await backend.dispose();
+  });
+
+  it("lists the fixture tools", async () => {
+    const tools = await backend.listTools(fixtureServer());
+    expect(tools).toHaveLength(6);
+    expect(tools.map((t) => t.name).sort()).toEqual(
+      ["add_numbers", "big_list", "echo_text", "failing_tool", "set_priority", "slow_tool"].sort(),
+    );
+  }, TIMEOUT);
+
+  it("serves two echo_text calls over the reused connection", async () => {
+    for (const text of ["hello", "world"]) {
+      const result = await backend.callTool(fixtureServer(), "echo_text", { text });
+      expect(result.isError).toBe(false);
+      expect(parseTextContent(result, 0)).toEqual({ text, upper: text.toUpperCase() });
+    }
+    // Both calls (plus listTools above) went through one persistent client.
+    expect(handle.clientCount()).toBe(1);
+  }, TIMEOUT);
+
+  it("reconnects when the server fingerprint changes", async () => {
+    const tools = await backend.listTools(fixtureServer("fixture-v2"));
+    expect(tools).toHaveLength(6);
+    // Old client evicted, exactly one client for the new fingerprint.
+    expect(handle.clientCount()).toBe(1);
+  }, TIMEOUT);
+
+  it("rejects requests presenting a wrong token", async () => {
+    const bad = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      token: "wrong-token-xyz",
+      requestTimeoutMs: 5000,
+    });
+    const err = await bad
+      .listTools(fixtureServer())
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/unauthorized/);
+    expect((err as Error).message).not.toContain("wrong-token-xyz");
+    await bad.dispose();
+  }, TIMEOUT);
+});
+
+describe("daemon shutdown", () => {
+  it("closeDaemon() stops the daemon", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+    expect(await backend.listTools(fixtureServer())).toHaveLength(6);
+    await backend.closeDaemon();
+    await handle.waitClosed();
+    await expect(
+      sendDaemonRequest(
+        handle.socketPath,
+        { id: "after-shutdown", token: handle.token, op: "ping" },
+        2000,
+      ),
+    ).rejects.toThrow(/connect failed/);
+    await backend.dispose();
+  }, TIMEOUT);
+});
+
+describe("daemon idle TTL", () => {
+  it("exits after the TTL elapses without requests", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, idleTtlMs: 200 });
+    handles.push(handle);
+    const pong = await sendDaemonRequest(
+      handle.socketPath,
+      { id: "ping-1", token: handle.token, op: "ping" },
+      5000,
+    );
+    expect(pong).toMatchObject({ id: "ping-1", ok: true, result: "pong" });
+    // No further requests: the idle timer fires and the daemon closes.
+    await handle.waitClosed();
+    await expect(
+      sendDaemonRequest(
+        handle.socketPath,
+        { id: "ping-2", token: handle.token, op: "ping" },
+        2000,
+      ),
+    ).rejects.toThrow(/connect failed/);
+    if (process.platform !== "win32") {
+      await expect(stat(handle.socketPath)).rejects.toThrow();
+    }
+  }, TIMEOUT);
+});
+
+describe("daemon single-instance", () => {
+  it("refuses a second start while one is live, restarts after close", async () => {
+    const ctx = await makeTempCtx();
+    const first = await startDaemon({ ctx });
+    handles.push(first);
+    await expect(startDaemon({ ctx })).rejects.toThrow(/already running/);
+    await first.close();
+    const second = await startDaemon({ ctx });
+    handles.push(second);
+    await second.close();
+  }, TIMEOUT);
+});
+
+describe("DaemonBackend fallback", () => {
+  it("throws a daemon error without fallback when unreachable", async () => {
+    const ctx = await makeTempCtx();
+    const backend = new DaemonBackend({ ctx, autoStart: false });
+    const err = await backend
+      .listTools(fixtureServer())
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/mcp2cli: daemon:/);
+    await backend.dispose();
+  }, TIMEOUT);
+
+  it("delegates to direct spawn when fallbackToDirectSpawn is set", async () => {
+    const ctx = await makeTempCtx();
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      fallbackToDirectSpawn: true,
+      requestTimeoutMs: TIMEOUT,
+    });
+    const tools = await backend.listTools(fixtureServer());
+    expect(tools).toHaveLength(6);
+    const result = await backend.callTool(fixtureServer(), "echo_text", {
+      text: "hi",
+    });
+    expect(result.isError).toBe(false);
+    expect(parseTextContent(result, 0)).toEqual({ text: "hi", upper: "HI" });
+    await backend.dispose();
+  }, TIMEOUT);
+
+  it("falls back when the daemon process fails to start", async () => {
+    const ctx = await makeTempCtx();
+    const backend = new DaemonBackend({
+      ctx,
+      daemonEntry: join(tmpdir(), "mcp2cli-no-such-daemon.js"),
+      spawnTimeoutMs: 500,
+      fallbackToDirectSpawn: true,
+      requestTimeoutMs: TIMEOUT,
+    });
+    const tools = await backend.listTools(fixtureServer());
+    expect(tools).toHaveLength(6);
+    await backend.dispose();
+  }, TIMEOUT);
+});

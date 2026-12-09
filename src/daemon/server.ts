@@ -1,0 +1,712 @@
+/**
+ * Persistent local MCP daemon.
+ *
+ * Keeps one connected SDK {@link Client} per MCP server (keyed by server id +
+ * fingerprint) so stdio servers stay alive across calls, and exposes them
+ * behind a tiny newline-delimited JSON protocol on a Unix socket (POSIX) or a
+ * Windows named pipe:
+ *
+ *   Request:  { id, token, op: "ping" | "listTools" | "callTool" | "shutdown",
+ *               server?, tool?, args? }
+ *   Response: { id, ok: true, result } | { id, ok: false, error }
+ *
+ * Authentication is a random token written to `daemon.token` (mode 0600) at
+ * startup; every request must present it. Error strings never contain server
+ * env values or header values (only ids, tool names, and SDK messages).
+ *
+ * Lifecycle: exits after `idleTtlMs` without requests (default 5 min),
+ * closes all clients on SIGTERM/SIGINT, and refuses a second start while a
+ * live daemon answers on the socket. `startDaemon` is suitable for in-process
+ * use (tests); `runDaemonMain` is the entry point for the spawned daemon
+ * process (`node dist/daemon/server.js`).
+ */
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { promises as fs } from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { cacheDir, defaultFsContext } from "../core/paths.js";
+import type {
+  CallResult,
+  FsContext,
+  ServerDef,
+  ToolDef,
+} from "../core/types.js";
+
+const DEFAULT_IDLE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_CLIENT_NAME = "mcp2cli";
+const DEFAULT_CLIENT_VERSION = "0.1.0";
+/** Timeout for the single-instance liveness probe at startup. */
+const PROBE_TIMEOUT_MS = 2000;
+
+/** Operations supported by the daemon protocol. */
+export type DaemonOp = "ping" | "listTools" | "callTool" | "shutdown";
+
+/** One newline-delimited JSON request sent to the daemon. */
+export interface DaemonRequest {
+  id: string | number;
+  token: string;
+  op: DaemonOp;
+  server?: ServerDef;
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
+/** One newline-delimited JSON response from the daemon. */
+export type DaemonResponse =
+  | { id: string | number | null; ok: true; result: unknown }
+  | { id: string | number | null; ok: false; error: string };
+
+/** Options for {@link startDaemon}. */
+export interface StartDaemonOptions {
+  ctx: FsContext;
+  /** Override the socket path (default: derived from the cache dir). */
+  socketPath?: string;
+  /** Override the token file path (default: derived from the cache dir). */
+  tokenPath?: string;
+  /** Idle time without requests before the daemon exits. Default 5 min. */
+  idleTtlMs?: number;
+  /** Per-request timeout in ms. Default 30s. */
+  requestTimeoutMs?: number;
+  clientName?: string;
+  clientVersion?: string;
+}
+
+/** Handle to a running daemon (in-process or test-owned). */
+export interface DaemonHandle {
+  readonly socketPath: string;
+  readonly tokenPath: string;
+  /** The auth token (also persisted at `tokenPath` for spawned clients). */
+  readonly token: string;
+  /** Gracefully close the listener and all MCP clients. Idempotent. */
+  close(): Promise<void>;
+  /** Resolves once the daemon has fully closed (idle TTL, signal, shutdown). */
+  waitClosed(): Promise<void>;
+  /** Number of currently connected MCP clients (observability for tests). */
+  clientCount(): number;
+}
+
+/** Unix socket path (POSIX) or named-pipe path (Windows) for the daemon. */
+export function daemonSocketPath(ctx: FsContext): string {
+  if (ctx.platform === "win32") {
+    const hash = createHash("sha1")
+      .update(cacheDir(ctx))
+      .digest("hex")
+      .slice(0, 16);
+    return `\\\\.\\pipe\\mcp2cli-daemon-${hash}`;
+  }
+  return path.join(cacheDir(ctx), "daemon.sock");
+}
+
+/** Path of the file holding the daemon auth token. */
+export function daemonTokenPath(ctx: FsContext): string {
+  return path.join(cacheDir(ctx), "daemon.token");
+}
+
+/**
+ * Send a single request to a running daemon and resolve with its response.
+ * Opens a fresh connection per call. Rejects on connect errors, timeouts, or
+ * malformed responses. A daemon rejection (`ok: false`) resolves normally —
+ * inspect `ok` to distinguish it from transport failures.
+ */
+export function sendDaemonRequest(
+  socketPath: string,
+  request: DaemonRequest,
+  timeoutMs: number,
+): Promise<DaemonResponse> {
+  return new Promise<DaemonResponse>((resolve, reject) => {
+    const sock = net.createConnection(socketPath);
+    let buffer = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      settle(() =>
+        reject(
+          new Error(
+            `mcp2cli: daemon: request timed out after ${timeoutMs}ms`,
+          ),
+        ),
+      );
+      sock.destroy();
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    sock.setEncoding("utf8");
+    sock.on("connect", () => {
+      sock.write(JSON.stringify(request) + "\n");
+    });
+    sock.on("data", (chunk: string) => {
+      buffer += chunk;
+      const idx = buffer.indexOf("\n");
+      if (idx < 0) return;
+      const line = buffer.slice(0, idx);
+      settle(() => {
+        sock.end();
+        try {
+          resolve(JSON.parse(line) as DaemonResponse);
+        } catch {
+          reject(new Error("mcp2cli: daemon: invalid response"));
+        }
+      });
+    });
+    sock.on("error", (err) => {
+      settle(
+        () =>
+          reject(
+            new Error(`mcp2cli: daemon: connect failed: ${messageOf(err)}`),
+          ),
+      );
+    });
+    sock.on("close", () => {
+      settle(() => reject(new Error("mcp2cli: daemon: connection closed")));
+    });
+  });
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Length-checked comparison to avoid throwing on mismatched sizes. */
+function tokensEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  try {
+    return timingSafeEqual(ab, bb);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge the parent process env with the server's configured env (server
+ * wins). The result is passed to the spawned process only — env values are
+ * never logged or included in error messages.
+ */
+function mergedEnv(serverEnv: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(serverEnv)) {
+    env[key] = value;
+  }
+  return env;
+}
+
+/** AbortSignal that fires after `ms`; call `cancel` to disarm it. */
+function abortAfter(ms: number): {
+  signal: AbortSignal;
+  cancel: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  // Don't keep the process alive just for the timeout handle.
+  if (typeof timer.unref === "function") timer.unref();
+  return { signal: controller.signal, cancel: () => clearTimeout(timer) };
+}
+
+interface ManagedClient {
+  client: Client;
+  serverId: string;
+}
+
+class DaemonImpl {
+  private readonly server = net.createServer();
+  private readonly sockets = new Set<net.Socket>();
+  private readonly clients = new Map<string, ManagedClient>();
+  private readonly connecting = new Map<string, Promise<ManagedClient>>();
+  private readonly clientName: string;
+  private readonly clientVersion: string;
+  private readonly requestTimeoutMs: number;
+  private readonly idleTtlMs: number;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private closed = false;
+  private closeResolve!: () => void;
+  private readonly closedPromise: Promise<void>;
+  private readonly onSignal = (): void => {
+    void this.close();
+  };
+
+  constructor(
+    private readonly socketPath: string,
+    private readonly tokenPath: string,
+    private readonly token: string,
+    private readonly platform: NodeJS.Platform,
+    opts: {
+      idleTtlMs: number;
+      requestTimeoutMs: number;
+      clientName: string;
+      clientVersion: string;
+    },
+  ) {
+    this.idleTtlMs = opts.idleTtlMs;
+    this.requestTimeoutMs = opts.requestTimeoutMs;
+    this.clientName = opts.clientName;
+    this.clientVersion = opts.clientVersion;
+    this.closedPromise = new Promise<void>((resolve) => {
+      this.closeResolve = resolve;
+    });
+    this.server.on("connection", (sock) => this.onConnection(sock));
+    this.server.on("error", () => {
+      // Binding errors are reported via listen(); runtime listener errors
+      // must never throw.
+    });
+    process.once("SIGTERM", this.onSignal);
+    process.once("SIGINT", this.onSignal);
+  }
+
+  handle(): DaemonHandle {
+    return {
+      socketPath: this.socketPath,
+      tokenPath: this.tokenPath,
+      token: this.token,
+      close: () => this.close(),
+      waitClosed: () => this.closedPromise,
+      clientCount: () => this.clients.size,
+    };
+  }
+
+  async listen(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error): void => {
+        if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") {
+          reject(
+            new Error(
+              `mcp2cli: daemon already running (socket ${this.socketPath})`,
+            ),
+          );
+        } else {
+          reject(err);
+        }
+      };
+      this.server.once("error", onError);
+      this.server.listen(this.socketPath, () => {
+        this.server.removeListener("error", onError);
+        resolve();
+      });
+    });
+    this.resetIdle();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return this.closedPromise;
+    this.closed = true;
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    process.removeListener("SIGTERM", this.onSignal);
+    process.removeListener("SIGINT", this.onSignal);
+    await new Promise<void>((resolve) => {
+      try {
+        this.server.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+    for (const sock of this.sockets) sock.destroy();
+    this.sockets.clear();
+    const entries = [...this.clients.values()];
+    this.clients.clear();
+    this.connecting.clear();
+    await Promise.allSettled(
+      entries.map((entry) => entry.client.close().catch(() => {})),
+    );
+    // Best effort: remove our socket/token files so a later start does not
+    // mistake them for a live daemon.
+    if (this.platform !== "win32") {
+      await fs.rm(this.socketPath, { force: true }).catch(() => {});
+    }
+    await fs.rm(this.tokenPath, { force: true }).catch(() => {});
+    this.closeResolve();
+  }
+
+  private resetIdle(): void {
+    if (this.closed || this.idleTtlMs <= 0) return;
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      void this.close();
+    }, this.idleTtlMs);
+    // The timer alone must not keep the process alive.
+    if (typeof this.idleTimer.unref === "function") this.idleTimer.unref();
+  }
+
+  private onConnection(sock: net.Socket): void {
+    this.sockets.add(sock);
+    sock.setEncoding("utf8");
+    let buffer = "";
+    sock.on("data", (chunk: string) => {
+      buffer += chunk;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (line.trim().length === 0) continue;
+        void this.onLine(sock, line);
+      }
+    });
+    sock.on("close", () => {
+      this.sockets.delete(sock);
+    });
+    sock.on("error", () => {
+      // Per-connection errors are answered (or already answered) on the
+      // request path; never let them throw.
+    });
+  }
+
+  private async onLine(sock: net.Socket, line: string): Promise<void> {
+    this.resetIdle();
+    let req: DaemonRequest | null = null;
+    try {
+      req = JSON.parse(line) as DaemonRequest;
+    } catch {
+      this.respond(sock, null, false, undefined, "mcp2cli: daemon: invalid request");
+      return;
+    }
+    const id = req?.id ?? null;
+    if (!req || typeof req !== "object" || typeof req.op !== "string") {
+      this.respond(sock, id, false, undefined, "mcp2cli: daemon: invalid request");
+      return;
+    }
+    if (typeof req.token !== "string" || !tokensEqual(req.token, this.token)) {
+      this.respond(sock, id, false, undefined, "mcp2cli: daemon: unauthorized");
+      return;
+    }
+    try {
+      const result = await this.withRequestTimeout(() => this.dispatch(req as DaemonRequest));
+      this.respond(sock, id, true, result, undefined);
+      if ((req as DaemonRequest).op === "shutdown") {
+        // Flush the response before tearing down.
+        setImmediate(() => {
+          void this.close();
+        });
+      }
+    } catch (err) {
+      this.respond(sock, id, false, undefined, messageOf(err));
+    }
+  }
+
+  private respond(
+    sock: net.Socket,
+    id: string | number | null,
+    ok: boolean,
+    result: unknown,
+    error: string | undefined,
+  ): void {
+    const payload: DaemonResponse =
+      ok
+        ? { id, ok: true, result }
+        : { id, ok: false, error: error ?? "mcp2cli: daemon: request failed" };
+    try {
+      sock.write(JSON.stringify(payload) + "\n");
+    } catch {
+      // The peer went away; nothing left to do.
+    }
+  }
+
+  private async dispatch(req: DaemonRequest): Promise<unknown> {
+    switch (req.op) {
+      case "ping":
+        return "pong";
+      case "shutdown":
+        return "shutdown";
+      case "listTools": {
+        if (!req.server) throw new Error("mcp2cli: daemon: listTools requires server");
+        return this.listTools(req.server);
+      }
+      case "callTool": {
+        if (!req.server) throw new Error("mcp2cli: daemon: callTool requires server");
+        if (!req.tool) throw new Error("mcp2cli: daemon: callTool requires tool");
+        return this.callTool(req.server, req.tool, req.args ?? {});
+      }
+      default:
+        throw new Error(`mcp2cli: daemon: unknown op: ${String(req.op)}`);
+    }
+  }
+
+  private async withRequestTimeout<T>(task: () => Promise<T>): Promise<T> {
+    const ms = this.requestTimeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        task(),
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`mcp2cli: daemon: request timed out after ${ms}ms`)),
+            ms,
+          );
+          if (typeof (timer as NodeJS.Timeout).unref === "function") {
+            (timer as NodeJS.Timeout).unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private clientKey(server: ServerDef): string {
+    return `${server.id} ${server.fingerprint}`;
+  }
+
+  /**
+   * Return the persistent client for `server`, connecting on first use.
+   * Entries with the same id but a different fingerprint are closed and
+   * replaced (the server definition changed — reconnect).
+   */
+  private async getClient(server: ServerDef): Promise<Client> {
+    const key = this.clientKey(server);
+    const existing = this.clients.get(key);
+    if (existing) return existing.client;
+    const inflight = this.connecting.get(key);
+    if (inflight) return (await inflight).client;
+    const promise = this.connectFresh(server);
+    this.connecting.set(key, promise);
+    try {
+      const managed = await promise;
+      for (const [otherKey, other] of this.clients) {
+        if (other.serverId === server.id && otherKey !== key) {
+          this.clients.delete(otherKey);
+          await other.client.close().catch(() => {});
+        }
+      }
+      this.clients.set(key, managed);
+      return managed.client;
+    } finally {
+      this.connecting.delete(key);
+    }
+  }
+
+  /** Drop a cached client so the next request reconnects (self-healing). */
+  private async dropClient(server: ServerDef): Promise<void> {
+    const key = this.clientKey(server);
+    const entry = this.clients.get(key);
+    if (entry) {
+      this.clients.delete(key);
+      await entry.client.close().catch(() => {});
+    }
+  }
+
+  private async connectFresh(server: ServerDef): Promise<ManagedClient> {
+    const client = new Client(
+      { name: this.clientName, version: this.clientVersion },
+      { capabilities: {} },
+    );
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      try {
+        await client.connect(this.createTransport(server), {
+          signal,
+          timeout: this.requestTimeoutMs,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("mcp2cli: ")) throw err;
+        // Never include env/header values — only the SDK error message.
+        throw new Error(
+          `mcp2cli: server "${server.id}": connect failed: ${messageOf(err)}`,
+        );
+      }
+      return { client, serverId: server.id };
+    } catch (err) {
+      await client.close().catch(() => {});
+      throw err;
+    } finally {
+      cancel();
+    }
+  }
+
+  private createTransport(
+    server: ServerDef,
+  ): StdioClientTransport | StreamableHTTPClientTransport {
+    const transport = server.transport;
+    if (transport.kind === "stdio") {
+      // Spawn the command as-is; never use a shell. Cross-platform process
+      // semantics are delegated to the SDK (cross-spawn, `shell: false`).
+      return new StdioClientTransport({
+        command: transport.command,
+        args: transport.args,
+        env: mergedEnv(transport.env),
+        cwd: transport.cwd,
+        stderr: "ignore",
+      });
+    }
+    if (transport.kind === "http") {
+      let url: URL;
+      try {
+        url = new URL(transport.url);
+      } catch {
+        // Never include header values (may be secrets) in the error.
+        throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
+      }
+      // Header values may contain secrets: pass through, never log.
+      return new StreamableHTTPClientTransport(url, {
+        requestInit: { headers: { ...transport.headers } },
+      });
+    }
+    const _exhaustive: never = transport;
+    throw new Error(
+      `mcp2cli: server "${server.id}": unsupported transport: ${JSON.stringify(_exhaustive)}`,
+    );
+  }
+
+  private async listTools(server: ServerDef): Promise<ToolDef[]> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      const tools: ToolDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listTools"]>>;
+        try {
+          page = await client.listTools(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.requestTimeoutMs,
+          });
+        } catch (err) {
+          await this.dropClient(server);
+          throw new Error(
+            `mcp2cli: server "${server.id}": listTools failed: ${messageOf(err)}`,
+          );
+        }
+        for (const tool of page.tools) {
+          tools.push({
+            name: tool.name,
+            description: tool.description,
+            inputSchema: (tool.inputSchema ?? {}) as Record<string, unknown>,
+            outputSchema: tool.outputSchema as Record<string, unknown> | undefined,
+            annotations: tool.annotations as ToolDef["annotations"],
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return tools;
+    } finally {
+      cancel();
+    }
+  }
+
+  private async callTool(
+    server: ServerDef,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<CallResult> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      let raw: Awaited<ReturnType<Client["callTool"]>>;
+      try {
+        raw = await client.callTool(
+          { name: toolName, arguments: args },
+          undefined,
+          { signal, timeout: this.requestTimeoutMs },
+        );
+      } catch (err) {
+        await this.dropClient(server);
+        throw new Error(
+          `mcp2cli: server "${server.id}": callTool "${toolName}" failed: ${messageOf(err)}`,
+        );
+      }
+      const content = Array.isArray(raw.content) ? [...raw.content] : [];
+      const result: CallResult = {
+        content,
+        isError: raw.isError === true,
+      };
+      if (isRecord(raw.structuredContent)) {
+        result.structuredContent = raw.structuredContent;
+      }
+      return result;
+    } finally {
+      cancel();
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Start the daemon: write a fresh token, refuse if a live daemon already
+ * answers on the socket, and listen for requests. Returns a handle whose
+ * `close()` tears everything down (also triggered by idle TTL, SIGTERM /
+ * SIGINT, or the `shutdown` op).
+ */
+export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandle> {
+  const ctx = opts.ctx;
+  const socketPath = opts.socketPath ?? daemonSocketPath(ctx);
+  const tokenPath = opts.tokenPath ?? daemonTokenPath(ctx);
+  const idleTtlMs = opts.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+  const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const clientName = opts.clientName ?? DEFAULT_CLIENT_NAME;
+  const clientVersion = opts.clientVersion ?? DEFAULT_CLIENT_VERSION;
+
+  await fs.mkdir(path.dirname(tokenPath), { recursive: true });
+
+  // Single-instance: if the token file names a live daemon, refuse to start.
+  const oldToken = await fs
+    .readFile(tokenPath, "utf8")
+    .then((text) => text.trim(), () => null);
+  if (oldToken) {
+    const alive = await sendDaemonRequest(
+      socketPath,
+      { id: "probe", token: oldToken, op: "ping" },
+      PROBE_TIMEOUT_MS,
+    )
+      .then((res) => res.ok === true && res.result === "pong")
+      .catch(() => false);
+    if (alive) {
+      throw new Error(`mcp2cli: daemon already running (socket ${socketPath})`);
+    }
+  }
+  if (ctx.platform !== "win32") {
+    // Stale socket from a dead daemon: unlink so we can bind.
+    await fs.rm(socketPath, { force: true }).catch(() => {});
+  }
+
+  const token = randomBytes(32).toString("hex");
+  await fs.writeFile(tokenPath, token + "\n", { mode: 0o600 });
+  // Enforce owner-only even when the file already existed.
+  await fs.chmod(tokenPath, 0o600).catch(() => {});
+
+  const daemon = new DaemonImpl(socketPath, tokenPath, token, ctx.platform, {
+    idleTtlMs,
+    requestTimeoutMs,
+    clientName,
+    clientVersion,
+  });
+  try {
+    await daemon.listen();
+  } catch (err) {
+    await fs.rm(tokenPath, { force: true }).catch(() => {});
+    throw err;
+  }
+  return daemon.handle();
+}
+
+/**
+ * Entry point for the spawned daemon process (`node dist/daemon/server.js`).
+ * Derives paths from the process environment, serves until idle TTL, a
+ * signal, or the `shutdown` op, then exits.
+ */
+export async function runDaemonMain(): Promise<void> {
+  const handle = await startDaemon({ ctx: defaultFsContext() });
+  await handle.waitClosed();
+}
+
+const invokedAsMain =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (invokedAsMain) {
+  runDaemonMain().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}
