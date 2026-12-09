@@ -1,3 +1,5 @@
+import { createInterface } from "node:readline";
+
 /**
  * Injectable I/O for the CLI so tests can capture output without touching
  * real stdio, HOME, or PATH. Production code uses {@link defaultIo}.
@@ -18,12 +20,32 @@ export interface CliIo {
    * force compact (pipe-friendly) output.
    */
   isTTY?: boolean;
+  /**
+   * Read one line of interactive input. Tests inject a queue; production
+   * uses the default readline implementation over process.stdin when
+   * attached to a TTY. Absent entirely when there is no line source.
+   */
+  readLine?: () => Promise<string>;
+}
+
+/** Default line reader: readline over process.stdin (TTY only, else ""). */
+async function defaultReadLine(): Promise<string> {
+  if (!process.stdin.isTTY) return "";
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return await new Promise<string>((resolve) => {
+      rl.question("", resolve);
+    });
+  } finally {
+    rl.close();
+  }
 }
 
 export function defaultIo(): CliIo {
   return {
     stdout: (text: string) => process.stdout.write(text),
     stderr: (text: string) => process.stderr.write(text),
+    readLine: defaultReadLine,
   };
 }
 
