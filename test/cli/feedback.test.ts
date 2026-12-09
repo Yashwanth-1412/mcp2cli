@@ -6,6 +6,8 @@ import { main } from "../../src/cli/main.js";
 import { startDaemon } from "../../src/daemon/server.js";
 import type { CliIo } from "../../src/cli/io.js";
 import { getServer, loadRegistry, saveRegistry } from "../../src/registry/registry.js";
+import { skillsStoreDir } from "../../src/core/paths.js";
+import { saveSchemaCache } from "../../src/schema/cache.js";
 import type { FsContext, ServerDef } from "../../src/core/types.js";
 
 const FIXTURE_SCRIPT = join(process.cwd(), "test", "fixtures", "server.ts");
@@ -230,4 +232,97 @@ describe("init installs the mcp2cli shim", () => {
     expect(readFileSync(shim, "utf8")).toContain("# mcp2cli managed shim");
     expect(io.outText()).toContain("Installed mcp2cli shim");
   }, 120_000);
+});
+
+describe("update refreshes skills + --force", () => {
+  it(
+    "rewrites a stale skill file even when the schema is unchanged",
+    async () => {
+      const { ctx } = makeCtx();
+      seedRegistry(ctx);
+      const ioFirst = memIo();
+      expect(await main(["node", "mcp2cli", "update", "fixture"], ctx, ioFirst)).toBe(0);
+      const skillPath = join(skillsStoreDir(ctx), "fixture", "SKILL.md");
+      const original = readFileSync(skillPath, "utf8");
+      writeFileSync(skillPath, `${original}\nJUNK\n`, "utf8");
+
+      const io = memIo();
+      expect(await main(["node", "mcp2cli", "update", "fixture"], ctx, io)).toBe(0);
+      expect(io.outText()).toContain("skill refreshed");
+      expect(readFileSync(skillPath, "utf8")).toBe(original);
+
+      const ioForce = memIo();
+      expect(
+        await main(["node", "mcp2cli", "update", "fixture", "--force"], ctx, ioForce),
+      ).toBe(0);
+      expect(ioForce.outText()).toContain("updated (forced");
+    },
+    120_000,
+  );
+});
+
+describe("--format collision (tool param named format)", () => {
+  it(
+    "--format goes to the tool param; --output-format is the output option",
+    async () => {
+      const { ctx } = makeCtx();
+      seedRegistry(ctx);
+
+      const ioHelp = memIo();
+      expect(await main(["node", "mcp2cli", "fixture", "scripted", "--help"], ctx, ioHelp)).toBe(0);
+      expect(ioHelp.outText()).toContain("use --output-format");
+      expect(ioHelp.outText()).not.toContain("--format json|text");
+
+      const ioParam = memIo();
+      expect(
+        await main(
+          ["node", "mcp2cli", "fixture", "scripted", "--format", "json", "--fields", "title"],
+          ctx,
+          ioParam,
+        ),
+      ).toBe(0);
+      expect(JSON.parse(ioParam.outText())).toEqual({ title: "Fixture" });
+
+      const ioAlias = memIo();
+      expect(
+        await main(
+          ["node", "mcp2cli", "fixture", "scripted", "--output-format", "json", "--fields", "title"],
+          ctx,
+          ioAlias,
+        ),
+      ).toBe(0);
+      expect(JSON.parse(ioAlias.outText())).toEqual({ title: "Fixture" });
+    },
+    120_000,
+  );
+});
+
+describe("list compaction", () => {
+  it("caps top-level and per-server listings for large tool sets", async () => {
+    const { ctx } = makeCtx();
+    seedRegistry(ctx);
+    const fakeTools = Array.from({ length: 60 }, (_, i) => ({
+      name: `tool_${String(i).padStart(2, "0")}`,
+      description: `Tool number ${i}`,
+      inputSchema: { type: "object", properties: {} },
+    }));
+    saveSchemaCache(ctx, "fixture", fakeTools);
+
+    const ioList = memIo();
+    expect(await main(["node", "mcp2cli", "list"], ctx, ioList)).toBe(0);
+    expect(ioList.outText()).toContain("(+50 more");
+
+    const ioDefault = memIo();
+    expect(await main(["node", "mcp2cli", "fixture", "--list"], ctx, ioDefault)).toBe(0);
+    const defaultLines = ioDefault.outText().trim().split("\n");
+    expect(defaultLines.length).toBeLessThanOrEqual(51);
+    expect(ioDefault.outText()).toContain("and 10 more");
+
+    const ioVerbose = memIo();
+    expect(
+      await main(["node", "mcp2cli", "fixture", "--list", "--verbose"], ctx, ioVerbose),
+    ).toBe(0);
+    expect(ioVerbose.outText().trim().split("\n")).toHaveLength(60);
+    expect(ioVerbose.outText()).toContain("Tool number 59");
+  });
 });

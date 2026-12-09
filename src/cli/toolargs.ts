@@ -258,6 +258,22 @@ export function parseToolArgs(
       continue;
     }
 
+    // Unambiguous alias for the output --format option, for tools whose own
+    // `format` parameter shadows it (e.g. chrome-devtools evaluate_script,
+    // whose --format takes function|script). Param `format` still wins for
+    // the literal --format flag.
+    if (name === "--output-format" && !byFlag.has(name)) {
+      const { value, next } = takeValue(name, inlineValue, i);
+      if (value !== "json" && value !== "text") {
+        throw new CliError(
+          `flag ${name}: expected "json" or "text", got ${JSON.stringify(value)}`,
+        );
+      }
+      output.format = value;
+      i = next;
+      continue;
+    }
+
     if (isOutputFlag(name)) {
       const opt = name.slice(2) as OutputOptionName;
       switch (opt) {
@@ -449,16 +465,26 @@ export function toolHelpText(
     "  Explicit flags win over --req-json/--stdin values.",
     "",
     "Output options:",
-    "  --pretty              Pretty-print JSON output.",
-    "  --text                Print string results verbatim (no JSON quoting).",
-    "  --format json|text    json: parse known text shapes (list_pages/network) and fenced JSON so --fields works; text: verbatim strings.",
-    "  --raw                 Print the full CallToolResult envelope.",
-    "  --fields a,b.c        Project output down to dotted field paths.",
-    "  --head N              Keep the first N array elements.",
-    "  --max-bytes N         Truncate output to N UTF-8 bytes.",
   );
+  const optLine = (name: OutputOptionName, text: string): void => {
+    if (!shadowed.has(name)) lines.push(text);
+  };
+  optLine("pretty", "  --pretty              Pretty-print JSON output.");
+  optLine("text", "  --text                Print string results verbatim (no JSON quoting).");
+  optLine(
+    "format",
+    "  --format json|text    json: parse known text shapes (list_pages/network) and fenced JSON so --fields works; text: verbatim strings. Alias: --output-format.",
+  );
+  optLine("raw", "  --raw                 Print the full CallToolResult envelope.");
+  optLine("fields", "  --fields a,b.c        Project output down to dotted field paths.");
+  optLine("head", "  --head N              Keep the first N array elements.");
+  optLine("max-bytes", "  --max-bytes N         Truncate output to N UTF-8 bytes.");
   for (const name of shadowed) {
-    lines.push(`  (note: --${name} is a tool parameter here, not the output option)`);
+    lines.push(
+      name === "format"
+        ? "  (note: --format is a tool parameter here; use --output-format for the output option)"
+        : `  (note: --${name} is a tool parameter here, not the output option)`,
+    );
   }
   lines.push(
     "",
@@ -488,8 +514,14 @@ export function serverHelpText(
     `Server "${serverId}" exposes ${tools.length} tool${tools.length === 1 ? "" : "s"}:`,
     "",
   ];
-  for (const tool of [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+  const sortedTools = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const tool of sortedTools.slice(0, 25)) {
     lines.push(`  ${tool.name}${tool.description ? ` — ${tool.description}` : ""}`);
+  }
+  if (sortedTools.length > 25) {
+    lines.push(
+      `  … and ${sortedTools.length - 25} more (run \`mcp2cli ${serverId} --list\` or \`--search <query>\`)`,
+    );
   }
   lines.push("", `Run \`mcp2cli ${serverId} <tool> --help\` for per-tool flags.`);
   return `${lines.join("\n")}\n`;

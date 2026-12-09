@@ -283,3 +283,50 @@ describe("DaemonBackend fallback", () => {
     await backend.dispose();
   }, TIMEOUT);
 });
+
+describe("daemon restart race", () => {
+  it("old daemon cleanup does not unlink the new daemon socket/token", async () => {
+    const ctx = await makeTempCtx();
+    const first = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(first);
+    // Connect a client so teardown has real async work (stdio child close)
+    // during which a replacement daemon can start.
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+    await backend.listTools(fixtureServer());
+
+    const closing = first.close();
+    // Wait until the old listener stops answering, then start its replacement.
+    let refused = false;
+    for (let i = 0; i < 50 && !refused; i++) {
+      try {
+        await sendDaemonRequest(
+          first.socketPath,
+          { id: "probe", token: first.token, op: "ping" },
+          200,
+        );
+      } catch {
+        refused = true;
+      }
+      if (!refused) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(refused).toBe(true);
+
+    const second = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(second);
+    await closing;
+
+    // The first daemon's guarded cleanup must have left the second
+    // daemon's socket/token files alone: it still answers ping.
+    const res = await sendDaemonRequest(
+      second.socketPath,
+      { id: "after-race", token: second.token, op: "ping" },
+      2000,
+    );
+    expect(res).toMatchObject({ id: "after-race", ok: true });
+    await backend.dispose();
+  }, TIMEOUT);
+});

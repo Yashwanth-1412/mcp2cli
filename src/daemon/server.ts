@@ -359,11 +359,22 @@ class DaemonImpl {
       entries.map((entry) => entry.client.close().catch(() => {})),
     );
     // Best effort: remove our socket/token files so a later start does not
-    // mistake them for a live daemon.
-    if (this.platform !== "win32") {
-      await fs.rm(this.socketPath, { force: true }).catch(() => {});
+    // mistake them for a live daemon — but ONLY if they are still ours.
+    // A restarted daemon may already have rebound the socket and written a
+    // fresh token while we were tearing down clients; unlinking then would
+    // orphan the live daemon (its socket/token vanish under it, so the
+    // next caller spawns a second daemon while this one still lingers).
+    try {
+      const current = (await fs.readFile(this.tokenPath, "utf8")).trim();
+      if (current === this.token) {
+        if (this.platform !== "win32") {
+          await fs.rm(this.socketPath, { force: true }).catch(() => {});
+        }
+        await fs.rm(this.tokenPath, { force: true }).catch(() => {});
+      }
+    } catch {
+      // Token file unreadable/missing: nothing safe to clean up.
     }
-    await fs.rm(this.tokenPath, { force: true }).catch(() => {});
     this.closeResolve();
   }
 

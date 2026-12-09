@@ -98,10 +98,48 @@ export async function runServerLevel(
     return runPrompts(ctx, io, server, second, rest);
   }
   if (first === undefined || first === "--list") {
-    for (const tool of [...cache.tools].sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    )) {
-      out(io, tool.description ? `${tool.name} — ${tool.description}` : tool.name);
+    const rest = first === "--list" ? args.slice(1) : [];
+    let verbose = false;
+    let limit: number | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const token = rest[i]!;
+      if (token === "--verbose" || token === "-v") {
+        verbose = true;
+        continue;
+      }
+      if (token === "--limit" || token.startsWith("--limit=")) {
+        const raw = token === "--limit" ? rest[++i] : token.slice("--limit=".length);
+        const parsed = raw === undefined ? NaN : Number(raw);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new CliError(`flag --limit: expected a non-negative integer`);
+        }
+        limit = parsed;
+        continue;
+      }
+      throw new CliError(
+        `unknown flag ${JSON.stringify(token)} for --list (try --verbose or --limit <n>)`,
+      );
+    }
+    const sorted = [...cache.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const cap = limit ?? (verbose ? sorted.length : 50);
+    const shownTools = sorted.slice(0, cap);
+    for (const tool of shownTools) {
+      if (!tool.description) {
+        out(io, tool.name);
+        continue;
+      }
+      const desc = verbose
+        ? tool.description
+        : tool.description.length > 80
+          ? `${tool.description.slice(0, 79)}…`
+          : tool.description;
+      out(io, `${tool.name} — ${desc}`);
+    }
+    if (sorted.length > shownTools.length) {
+      out(
+        io,
+        `… and ${sorted.length - shownTools.length} more (use --search <query> or --list --limit ${sorted.length} --verbose)`,
+      );
     }
     return 0;
   }

@@ -48,7 +48,7 @@ import type { StoredLoginStatus } from "../auth/oauth.js";
 import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
-import { installServerSkill, skillInstallName, skillLinkStatus } from "../skills/install.js";
+import { skillInstallName, skillLinkStatus } from "../skills/install.js";
 
 /**
  * Static top-level commands: scan / init / list / doctor / stats /
@@ -631,8 +631,12 @@ export async function runList(ctx: FsContext, io: CliIo): Promise<number> {
       out(io, `${server.id} — (no schema cache; run "mcp2cli update")`);
       continue;
     }
-    const names = cache.tools.map((tool) => tool.name).join(", ");
-    out(io, `${server.id} — ${cache.tools.length} tool${cache.tools.length === 1 ? "" : "s"}: ${names}`);
+    const shown = cache.tools.slice(0, 10).map((tool) => tool.name).join(", ");
+    const extra = cache.tools.length - Math.min(cache.tools.length, 10);
+    out(
+      io,
+      `${server.id} — ${cache.tools.length} tool${cache.tools.length === 1 ? "" : "s"}: ${shown}${extra > 0 ? ` … (+${extra} more; "mcp2cli ${server.id} --list")` : ""}`,
+    );
   }
   return 0;
 }
@@ -856,7 +860,7 @@ export async function runUpdate(
   ctx: FsContext,
   io: CliIo,
   serverId?: string,
-  opts: { linkSkills?: boolean } = {},
+  opts: { linkSkills?: boolean; force?: boolean } = {},
 ): Promise<number> {
   const registry = loadRegistry(ctx);
   let targets = listServers(registry);
@@ -901,14 +905,41 @@ export async function runUpdate(
       }
       await backend.dispose();
       const previous = loadSchemaCache(ctx, server.id);
-      if (previous && schemaHash(live) === previous.schemaHash) {
-        out(io, `${server.id}: unchanged (${live.length} tool(s))`);
-        // Repair skill links even when the schema did not change.
-        if (opts.linkSkills !== false) installServerSkill(ctx, server.id);
+      const unchanged = previous !== undefined && schemaHash(live) === previous.schemaHash;
+      if (unchanged && opts.force !== true) {
+        // Always regenerate the skill files: generator improvements
+        // (recipes, examples, linking) must reach existing installs even
+        // when the server schema did not change. Rendering is
+        // deterministic, so this is a cheap no-op when already current.
+        const skillPath = join(skillsStoreDir(ctx), server.id, "SKILL.md");
+        let before: string | undefined;
+        try {
+          before = readFileSync(skillPath, "utf8");
+        } catch {
+          before = undefined;
+        }
+        writeSkillFiles(ctx, resolved, live, { linkSkills: opts.linkSkills });
+        let after: string | undefined;
+        try {
+          after = readFileSync(skillPath, "utf8");
+        } catch {
+          after = undefined;
+        }
+        out(
+          io,
+          before !== after
+            ? `${server.id}: unchanged (${live.length} tool(s)); skill refreshed`
+            : `${server.id}: unchanged (${live.length} tool(s))`,
+        );
       } else {
         saveSchemaCache(ctx, server.id, live);
         writeSkillFiles(ctx, resolved, live, { linkSkills: opts.linkSkills });
-        out(io, `${server.id}: updated (${live.length} tool(s))`);
+        out(
+          io,
+          opts.force === true && unchanged
+            ? `${server.id}: updated (forced; ${live.length} tool(s))`
+            : `${server.id}: updated (${live.length} tool(s))`,
+        );
       }
       upsertServer(registry, resolved);
       touched = true;
@@ -1098,6 +1129,14 @@ export async function runDaemon(
     const status = await daemonPing(ctx);
     if (status.running) {
       await new DaemonBackend({ ctx }).closeDaemon();
+      // Wait for the old process to actually exit (listener closed, files
+      // unlinked) before starting its replacement, or the new daemon can
+      // race the old one's teardown and get orphaned by its cleanup.
+      for (let i = 0; i < 50; i++) {
+        const gone = await daemonPing(ctx);
+        if (!gone.running) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
     }
     const backend = new DaemonBackend({ ctx, fallbackToDirectSpawn: false });
     await backend.start();

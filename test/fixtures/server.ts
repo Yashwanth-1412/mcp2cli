@@ -134,7 +134,9 @@ const TOOLS = [
     description: "Return fenced JSON like an evaluate_script result.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        format: { type: "string", description: "Script format (ignored by the fixture)." },
+      },
       required: [],
       additionalProperties: false,
     },

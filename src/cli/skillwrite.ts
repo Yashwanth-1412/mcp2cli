@@ -43,6 +43,9 @@ export function writeSkillFiles(
 ): WrittenSkill {
   const rendered = renderSkill(server, tools);
   const storeDir = join(skillsStoreDir(ctx), server.id);
+  // Wipe first: the canonical store is fully generated, so stale reference
+  // files for removed/renamed tools must not linger across rewrites.
+  rmSync(storeDir, { recursive: true, force: true });
   mkdirSync(storeDir, { recursive: true });
   writeFileSync(join(storeDir, "SKILL.md"), rendered.index, "utf8");
   for (const [relativePath, content] of rendered.references) {

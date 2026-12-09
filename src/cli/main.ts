@@ -135,8 +135,12 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .description("Re-probe a server, refresh its cached schema and regenerate its skill if tools changed")
     .argument("[server]", "Server id (omit for all)")
     .option("--no-link-skills", "Do not link generated skills into harness skill dirs (~/.agents/skills etc)")
-    .action(async (server: string | undefined, options: { linkSkills?: boolean }) => {
-      programExitCode = await runUpdate(ctx, io, server, { linkSkills: options.linkSkills });
+    .option("--force", "Rewrite skill files and cache even when the schema is unchanged")
+    .action(async (server: string | undefined, options: { linkSkills?: boolean; force?: boolean }) => {
+      programExitCode = await runUpdate(ctx, io, server, {
+        linkSkills: options.linkSkills,
+        force: options.force,
+      });
     });
 
   program
