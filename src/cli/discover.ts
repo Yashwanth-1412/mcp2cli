@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parse as parseToml } from "smol-toml";
 import { allAdapters } from "../adapters/index.js";
+import { sanitizeJsonc, stripBom } from "../adapters/common.js";
 import type { DiscoveredServer, FsContext } from "../core/types.js";
+import { err } from "./io.js";
+import type { CliIo } from "./io.js";
 
 /**
  * Shared discovery helper: for every adapter, resolve `candidatePaths`,
@@ -14,7 +18,29 @@ export interface DiscoveredWithFile extends DiscoveredServer {
   file: string;
 }
 
-export function discoverServers(ctx: FsContext): DiscoveredWithFile[] {
+/**
+ * True when an existing candidate file cannot be parsed at all (as opposed
+ * to valid-but-empty config). JSON files are probed with the same tolerant
+ * JSONC sanitizer the adapters use; TOML files with smol-toml.
+ */
+function looksMalformed(filePath: string, content: string): boolean {
+  if (/\.toml$/i.test(filePath)) {
+    try {
+      parseToml(content);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  try {
+    JSON.parse(sanitizeJsonc(stripBom(content)));
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function discoverServers(ctx: FsContext, io?: CliIo): DiscoveredWithFile[] {
   const found: DiscoveredWithFile[] = [];
   for (const adapter of allAdapters()) {
     let paths: string[];
@@ -35,10 +61,13 @@ export function discoverServers(ctx: FsContext): DiscoveredWithFile[] {
       try {
         parsed = adapter.parse(filePath, content);
       } catch {
-        continue;
+        parsed = [];
       }
       for (const server of parsed) {
         found.push({ ...server, file: filePath });
+      }
+      if (io && parsed.length === 0 && looksMalformed(filePath, content)) {
+        err(io, `warning: could not parse ${filePath} (skipping)`);
       }
     }
   }

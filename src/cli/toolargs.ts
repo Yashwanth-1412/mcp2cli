@@ -178,8 +178,15 @@ export function parseToolArgs(
   ): { value: string; next: number } => {
     if (inlineValue !== undefined) return { value: inlineValue, next: i + 1 };
     const next = rawArgs[i + 1];
-    if (next === undefined || (next.startsWith("-") && next !== "-")) {
-      throw new CliError(`flag ${flag}: expects a value`);
+    // Negative numbers are values, not flags (`--page-id -1`).
+    const negativeNumber = /^-(?:\d+(?:\.\d+)?|\.\d+)$/;
+    if (
+      next === undefined ||
+      (next.startsWith("-") && next !== "-" && !negativeNumber.test(next))
+    ) {
+      throw new CliError(
+        `flag ${flag}: expects a value (use ${flag}=<value> when the value starts with "-")`,
+      );
     }
     return { value: next, next: i + 2 };
   };
@@ -272,6 +279,7 @@ export function parseToolArgs(
         );
       }
       output.format = value;
+      if (value === "text") output.text = true;
       i = next;
       continue;
     }
@@ -324,6 +332,7 @@ export function parseToolArgs(
             );
           }
           output.format = value;
+          if (value === "text") output.text = true;
           i = next;
           break;
         }

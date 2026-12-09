@@ -18,10 +18,19 @@ export const OPENCODE_ADAPTER_ID = "opencode";
 
 /** OpenCode global config (JSON, with JSONC tolerated by the parser). */
 export function opencodeGlobalPaths(ctx: FsContext): string[] {
-  return [
-    joinFor(ctx, ctx.home, ".config", "opencode", "opencode.json"),
-    joinFor(ctx, ctx.home, ".config", "opencode", "opencode.jsonc"),
-  ];
+  const base =
+    ctx.platform === "win32"
+      ? joinFor(
+          ctx,
+          ctx.env.APPDATA ?? joinFor(ctx, ctx.home, "AppData", "Roaming"),
+          "opencode",
+        )
+      : joinFor(
+          ctx,
+          ctx.env.XDG_CONFIG_HOME ?? joinFor(ctx, ctx.home, ".config"),
+          "opencode",
+        );
+  return [joinFor(ctx, base, "opencode.json"), joinFor(ctx, base, "opencode.jsonc")];
 }
 
 /** OpenCode project config at the repository root. */

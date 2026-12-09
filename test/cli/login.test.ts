@@ -199,7 +199,7 @@ describe("mcp2cli login/logout", () => {
     expect(io.outText()).toContain("URL: http://127.0.0.1:9/mcp");
   });
 
-  it("logout with nothing stored succeeds; unknown server exits 2; stdio login exits 2", async () => {
+  it("logout with nothing stored succeeds; unknown server exits 1; stdio login exits 2", async () => {
     const ctx = makeCtx();
     seed(ctx, [httpServer(mcpUrl()), stdioServer()]);
     const ioLogout = memIo();
@@ -207,10 +207,10 @@ describe("mcp2cli login/logout", () => {
     expect(ioLogout.outText()).toMatch(/No stored credentials/);
 
     await expect(runLogout(ctx, memIo(), "missing")).rejects.toMatchObject({
-      exitCode: 2,
+      exitCode: 1,
     });
     await expect(runLogin(ctx, memIo(), "missing", { status: true })).rejects.toMatchObject(
-      { exitCode: 2 },
+      { exitCode: 1 },
     );
     await expect(runLogin(ctx, memIo(), "local", {})).rejects.toMatchObject({
       exitCode: 2,

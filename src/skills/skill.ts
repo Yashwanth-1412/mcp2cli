@@ -191,7 +191,7 @@ function renderIndex(input: {
     if (byName.has("select_page")) {
       recipes.push(`${binary} ${serverId} select_page --page-id selected`);
     }
-    recipes.push(`${binary} ${serverId} defaults ${serverId} pageId=selected`);
+    recipes.push(`${binary} defaults ${serverId} pageId=selected`);
   }
   if (byName.has("list_network_requests")) {
     recipes.push(

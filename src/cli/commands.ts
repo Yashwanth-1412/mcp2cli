@@ -62,6 +62,7 @@ export const TOP_COMMANDS = [
   "init",
   "scan",
   "list",
+  "search",
   "doctor",
   "stats",
   "remove",
@@ -119,8 +120,33 @@ export function printDiscovered(io: CliIo, discovered: DiscoveredWithFile[]): vo
 
 // --- scan -------------------------------------------------------------------
 
-export async function runScan(ctx: FsContext, io: CliIo): Promise<number> {
-  const discovered = discoverServers(ctx);
+export interface ScanOptions {
+  /** Emit a JSON array instead of the padded table. */
+  json?: boolean;
+}
+
+export async function runScan(
+  ctx: FsContext,
+  io: CliIo,
+  opts: ScanOptions = {},
+): Promise<number> {
+  const discovered = discoverServers(ctx, io);
+  if (opts.json) {
+    io.stdout(
+      `${JSON.stringify(
+        discovered.map((server) => ({
+          name: server.name,
+          harness: server.source.harness,
+          scope: server.source.scope,
+          status: server.enabled ? "enabled" : "disabled",
+          summary: server.displaySummary,
+        })),
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
   printDiscovered(io, discovered);
   return 0;
 }
@@ -186,7 +212,7 @@ export async function runInit(
   io: CliIo,
   opts: InitOptions = {},
 ): Promise<number> {
-  const discovered = discoverServers(ctx);
+  const discovered = discoverServers(ctx, io);
   printDiscovered(io, discovered);
   if (discovered.length === 0) return 1;
 
@@ -661,28 +687,127 @@ export async function runAdd(
 
 // --- list -------------------------------------------------------------------
 
-export async function runList(ctx: FsContext, io: CliIo): Promise<number> {
+export interface ListOptions {
+  /** Emit a JSON array instead of the human summary lines. */
+  json?: boolean;
+  /** Human output: list every tool name instead of the first 10. */
+  verbose?: boolean;
+}
+
+export async function runList(
+  ctx: FsContext,
+  io: CliIo,
+  opts: ListOptions = {},
+): Promise<number> {
   const registry = loadRegistry(ctx);
   const servers = listServers(registry);
   if (servers.length === 0) {
-    out(io, 'No converted servers yet. Run "mcp2cli init" to convert harness configs.');
+    if (opts.json) io.stdout("[]\n");
+    else out(io, 'No converted servers yet. Run "mcp2cli init" to convert harness configs.');
     return 0;
   }
   for (const warning of reservedNameWarnings(registry)) {
     err(io, warning);
   }
-  for (const server of servers) {
-    const cache = loadSchemaCache(ctx, server.id);
+  const entries = servers.map((server) => ({
+    server,
+    cache: loadSchemaCache(ctx, server.id),
+  }));
+  if (opts.json) {
+    io.stdout(
+      `${JSON.stringify(
+        entries.map(({ server, cache }) => ({
+          id: server.id,
+          name: server.name,
+          tools: cache?.tools.length ?? 0,
+          names: cache?.tools.map((tool) => tool.name) ?? [],
+        })),
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+  for (const { server, cache } of entries) {
     if (!cache) {
       out(io, `${server.id} — (no schema cache; run "mcp2cli update")`);
       continue;
     }
-    const shown = cache.tools.slice(0, 10).map((tool) => tool.name).join(", ");
-    const extra = cache.tools.length - Math.min(cache.tools.length, 10);
+    const names = cache.tools.map((tool) => tool.name);
+    const shown = opts.verbose ? names.join(", ") : names.slice(0, 10).join(", ");
+    const extra = opts.verbose ? 0 : names.length - Math.min(names.length, 10);
     out(
       io,
       `${server.id} — ${cache.tools.length} tool${cache.tools.length === 1 ? "" : "s"}: ${shown}${extra > 0 ? ` … (+${extra} more; "mcp2cli ${server.id} --list")` : ""}`,
     );
+  }
+  return 0;
+}
+
+// --- search -----------------------------------------------------------------
+
+export interface SearchOptions {
+  /** Emit full-description JSON matches instead of one-line human rows. */
+  json?: boolean;
+}
+
+/** Tool names/descriptions longer than this are ellipsized in the human list. */
+const SEARCH_DESCRIPTION_CHARS = 80;
+/** Maximum human search rows before the "narrow the query" footer. */
+const SEARCH_ROW_CAP = 50;
+
+/**
+ * Search every converted server's cached tool names and descriptions.
+ * Read-only: uses the schema cache, never probes a server.
+ */
+export async function runSearch(
+  ctx: FsContext,
+  io: CliIo,
+  query: string,
+  opts: SearchOptions = {},
+): Promise<number> {
+  const needle = query.trim().toLowerCase();
+  if (needle === "") {
+    throw new CliError("mcp2cli: search needs a non-empty query", 2);
+  }
+  const registry = loadRegistry(ctx);
+  const matches: { server: string; name: string; description: string }[] = [];
+  for (const server of listServers(registry)) {
+    const cache = loadSchemaCache(ctx, server.id);
+    if (!cache) continue;
+    for (const tool of cache.tools) {
+      const description = tool.description ?? "";
+      if (
+        !tool.name.toLowerCase().includes(needle) &&
+        !description.toLowerCase().includes(needle)
+      ) {
+        continue;
+      }
+      matches.push({ server: server.id, name: tool.name, description });
+    }
+  }
+  if (opts.json) {
+    io.stdout(`${JSON.stringify(matches, null, 2)}\n`);
+    return 0;
+  }
+  if (matches.length === 0) {
+    out(io, `No tools matched ${JSON.stringify(query)}.`);
+    return 0;
+  }
+  const shown = matches.slice(0, SEARCH_ROW_CAP);
+  for (const match of shown) {
+    const description =
+      match.description.length > SEARCH_DESCRIPTION_CHARS
+        ? `${match.description.slice(0, SEARCH_DESCRIPTION_CHARS - 1).trimEnd()}\u2026`
+        : match.description;
+    out(
+      io,
+      `${match.server}: ${match.name}${description ? ` — ${description}` : ""}`,
+    );
+  }
+  const remaining = matches.length - shown.length;
+  if (remaining > 0) {
+    out(io, `… and ${remaining} more (narrow the query)`);
   }
   return 0;
 }
@@ -1011,16 +1136,23 @@ export async function runStats(
       serverRows,
     )}\n`,
   );
-  const toolRows = Object.entries(agg.tools).map(([id, bucket]) => [
-    id,
-    String(bucket.calls),
-    String(bucket.okCalls),
-    String(bucket.errorCalls),
-    String(bucket.p50DurationMs),
-  ]);
+  const toolRows = Object.entries(agg.tools)
+    .sort(([aKey, a], [bKey, b]) => b.calls - a.calls || (aKey < bKey ? -1 : aKey > bKey ? 1 : 0))
+    .map(([id, bucket]) => [
+      id,
+      String(bucket.calls),
+      String(bucket.okCalls),
+      String(bucket.errorCalls),
+      String(bucket.p50DurationMs),
+    ]);
+  const shownTools = toolRows.slice(0, 25);
   io.stdout(
-    `\n${formatTable(["tool", "calls", "ok", "errors", "p50-ms"], toolRows)}\n`,
+    `\n${formatTable(["tool", "calls", "ok", "errors", "p50-ms"], shownTools)}\n`,
   );
+  const hiddenTools = toolRows.length - shownTools.length;
+  if (hiddenTools > 0) {
+    out(io, `… and ${hiddenTools} more (stats --json for all)`);
+  }
   return 0;
 }
 
@@ -1160,9 +1292,9 @@ function shellQuote(value: string): string {
  * so `mcp2cli` is on PATH after a source checkout run. A foreign file at
  * the destination is left untouched. Called at the end of `init`.
  */
-function installBinaryShim(ctx: FsContext, io: CliIo): void {
+export function installBinaryShim(ctx: FsContext, io: CliIo): void {
   const destDir = join(ctx.home, ".local", "bin");
-  const dest = join(destDir, "mcp2cli");
+  const dest = join(destDir, ctx.platform === "win32" ? "mcp2cli.cmd" : "mcp2cli");
   try {
     if (existsSync(dest)) {
       let head = "";
@@ -1188,15 +1320,26 @@ function installBinaryShim(ctx: FsContext, io: CliIo): void {
       return;
     }
     mkdirSync(destDir, { recursive: true });
-    writeFileSync(
-      dest,
-      `#!/bin/sh\n${SHIM_MARKER} — regenerated by "mcp2cli init"\nexec node ${shellQuote(target)} "$@"\n`,
-      { mode: 0o755 },
-    );
-    try {
-      chmodSync(dest, 0o755);
-    } catch {
-      // Best effort; writeFileSync mode usually suffices on POSIX.
+    if (ctx.platform === "win32") {
+      // Windows batch shim: quote the node target (and any quote in the path)
+      // and forward all arguments. The marker stays in the second line.
+      const quotedTarget = target.replace(/"/g, '""');
+      writeFileSync(
+        dest,
+        `@echo off\r\nREM ${SHIM_MARKER} — regenerated by "mcp2cli init"\r\nnode "${quotedTarget}" %*\r\n`,
+        "utf8",
+      );
+    } else {
+      writeFileSync(
+        dest,
+        `#!/bin/sh\n${SHIM_MARKER} — regenerated by "mcp2cli init"\nexec node ${shellQuote(target)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      try {
+        chmodSync(dest, 0o755);
+      } catch {
+        // Best effort; writeFileSync mode usually suffices on POSIX.
+      }
     }
     const inPath = (ctx.env.PATH ?? "").split(delimiter).includes(destDir);
     if (inPath) {
@@ -1545,7 +1688,7 @@ function defaultManualCallback(io: CliIo): (authorizeUrl: string) => Promise<str
     }
     throw new CliError(
       "mcp2cli: cannot read the pasted redirect URL (no interactive input); " +
-        "re-run in a TTY or pipe the redirect URL via --stdin",
+        "re-run in a TTY or pipe the redirect URL on stdin",
       2,
     );
   };
@@ -1570,7 +1713,7 @@ export async function runLogin(
   if (!server) {
     throw new CliError(
       `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
-      2,
+      1,
     );
   }
   if (opts.status) {
@@ -1635,7 +1778,7 @@ export async function runLogout(
   if (!server) {
     throw new CliError(
       `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
-      2,
+      1,
     );
   }
   if (server.transport.kind !== "http") {

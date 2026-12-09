@@ -122,12 +122,15 @@ Claude Code        Cursor             Codex              OpenCode
 | Command | What it does |
 | --- | --- |
 | `mcp2cli init [--yes] [--no-link-skills] [--no-install-bin]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. Generated skills are automatically linked into detected harness skill dirs (`~/.agents/skills`, plus OpenCode/Claude/Cursor/Codex when present) so agents discover them with no extra setup, and a `~/.local/bin/mcp2cli` shim is installed. `--yes` accepts defaults for non-interactive use; `--no-link-skills`/`--no-install-bin` skip those steps. |
-| `mcp2cli scan` | List MCP servers found in existing harness configs. Read-only; secrets redacted. |
+| `mcp2cli scan [--json]` | List MCP servers found in existing harness configs. Read-only; secrets redacted. `--json` emits `{name,harness,scope,status,summary}` records. |
 | `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth\|--daemon\|--no-daemon]) [--cwd <dir>] [--no-probe] [--force] [--no-link-skills]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does (including auto-linking). `--oauth` opts a remote server into Bearer-token login; `--daemon`/`--no-daemon` pin the per-server backend. |
-| `mcp2cli list` | List converted servers and their tools. |
+| `mcp2cli list [--json] [--verbose]` | List converted servers and their tools. `--verbose` prints every tool name; `--json` emits `{id,name,tools,names}` records. |
+| `mcp2cli search <query> [--json]` | Search cached tool names and descriptions across converted servers (case-insensitive substring). `--json` emits full descriptions. |
 | `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift, plus backend mode, daemon status, skill links, CDP reachability and duplicate-client risks. `--offline` uses the cache without probing servers. |
 | `mcp2cli defaults <server> [key=value …] [--unset <key>\|--clear]` | Show or set registry-level default tool arguments for a server (for example `pageId=selected` for browser servers). |
 | `mcp2cli daemon status\|stop\|restart` | Inspect or control the persistent MCP daemon (pid, socket, idle TTL remaining, connected servers). TTL is configurable via `MCP2CLI_DAEMON_TTL_MS`. |
+| `mcp2cli login <server> [--manual] [--status]` | Log in to a remote HTTP server with OAuth (explicit opt-in). `--manual` prints the authorize URL and reads the redirect URL from stdin; `--status` shows stored state without touching the network. |
+| `mcp2cli logout <server>` | Delete stored OAuth credentials for a server. |
 | `mcp2cli stats [--server ID] [--json] [--reset]` | Show local usage statistics. `--json` emits the aggregate; `--reset` deletes the log. |
 | `mcp2cli remove <server>` | Remove a converted server: registry entry, cached schema and generated skill. Harness configs are not touched. |
 | `mcp2cli update [server] [--no-link-skills]` | Re-probe a server (or all servers), refresh the cached schema and regenerate its skill if the tools changed; also repairs skill links. |
@@ -165,7 +168,9 @@ parseable.
 | Option | Effect |
 | --- | --- |
 | `--pretty` | Indent JSON with 2 spaces. For humans; omit it in pipelines. |
-| `--raw` | Emit the result payload as text instead of JSON-shaped output. |
+| `--text` | Print string results verbatim instead of JSON-quoted. |
+| `--format json\|text` | `json` parses known text shapes (`list_pages`, network requests) and fenced JSON so `--fields`/`--head` apply; `text` prints strings verbatim. Alias: `--output-format`. |
+| `--raw` | Print the full CallToolResult envelope as JSON. |
 | `--fields a,b.c` | Project objects down to the listed dotted paths. Arrays are projected element-wise; missing paths are omitted. |
 | `--head N` | Keep the first `N` elements of a top-level array. |
 | `--max-bytes N` | Cap output at `N` UTF-8 bytes and append `…[truncated]`. This applies to the serialized output, so a truncated payload is for inspection, not for `jq`. |

@@ -67,7 +67,8 @@ describe("generated skill recipes", () => {
 
   it("includes tested selected-page recipes instead of generic placeholders", () => {
     expect(rendered.index).toContain("select(.selected)");
-    expect(rendered.index).toContain("defaults chrome-devtools pageId=selected");
+    expect(rendered.index).toContain("mcp2cli defaults chrome-devtools pageId=selected");
+    expect(rendered.index).not.toContain("chrome-devtools defaults chrome-devtools");
     expect(rendered.index).toContain("page_id = next(");
     expect(rendered.index).not.toContain(".items[].id");
   });
