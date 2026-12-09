@@ -219,16 +219,23 @@ mcp2cli stats --json \
   | jq '.servers.gitlab | {calls, errorRate, p50DurationMs, totalResponseBytes, lastUsed}'
 ```
 
-Illustrative default table:
+Illustrative default table (a per-server summary followed by the top tools,
+sorted by call count):
 
 ```text
-SERVER   TOOL                   CALLS  ERR%  P50    BYTES OUT  LAST USED
-gitlab   list_merge_requests    128    0.0   412ms  1.2 MB     2h ago
-gitlab   get_merge_request       41    2.4   388ms  640 KB     2h ago
-github   search_issues           37    0.0   611ms  980 KB     1d ago
+server  calls  ok   errors  err-rate  p50-ms  trunc  last-used
+gitlab  169    165  4       0.0237    401     0      2026-12-09T10:14:00.000Z
+github  37     37   0       0       611     0      2026-12-08T09:20:00.000Z
 
-169 calls · 2.8 MB transferred · recorded only on this machine
+tool                    calls  ok   errors  p50-ms
+gitlab/list_merge_requests  128    128  0       412
+gitlab/get_merge_request     41    39   2       388
+github/search_issues         37    37   0       611
 ```
+
+The tools table shows at most 25 rows; when more exist it ends with
+`… and N more (stats --json for all)`. Use `--json` for the complete
+aggregate.
 
 Illustrative `--json` shape (field names match the aggregate):
 

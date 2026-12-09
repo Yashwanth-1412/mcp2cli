@@ -66,7 +66,11 @@ export function skillLinkTargets(ctx: FsContext): SkillLinkTarget[] {
 
   const opencodeBase =
     ctx.platform === "win32"
-      ? joinFor(ctx, ctx.home, "AppData", "Roaming", "opencode")
+      ? joinFor(
+          ctx,
+          ctx.env.APPDATA ?? joinFor(ctx, ctx.home, "AppData", "Roaming"),
+          "opencode",
+        )
       : joinFor(ctx, ctx.env.XDG_CONFIG_HOME ?? joinFor(ctx, ctx.home, ".config"), "opencode");
   if (isDirectory(opencodeBase)) {
     targets.push({ label: "opencode/skills", root: joinFor(ctx, opencodeBase, "skills") });

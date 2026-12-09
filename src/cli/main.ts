@@ -19,6 +19,7 @@ import {
   runLogout,
   runRemove,
   runScan,
+  runSearch,
   runStats,
   runUpdate,
 } from "./commands.js";
@@ -93,15 +94,30 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
   program
     .command("scan")
     .description("List MCP servers found in existing harness configs (read-only, secrets redacted)")
-    .action(async () => {
-      programExitCode = await runScan(ctx, io);
+    .option("--json", "Emit discovered servers as JSON")
+    .action(async (options: { json?: boolean }) => {
+      programExitCode = await runScan(ctx, io, { json: options.json });
     });
 
   program
     .command("list")
     .description("List converted servers and their tools")
-    .action(async () => {
-      programExitCode = await runList(ctx, io);
+    .option("--json", "Emit converted servers and full tool names as JSON")
+    .option("--verbose", "Show every tool name (default: first 10)")
+    .action(async (options: { json?: boolean; verbose?: boolean }) => {
+      programExitCode = await runList(ctx, io, {
+        json: options.json,
+        verbose: options.verbose,
+      });
+    });
+
+  program
+    .command("search")
+    .description("Search tool names and descriptions across converted servers")
+    .argument("<query>", "Case-insensitive substring to match")
+    .option("--json", "Emit full match details as JSON")
+    .action(async (query: string, options: { json?: boolean }) => {
+      programExitCode = await runSearch(ctx, io, query, { json: options.json });
     });
 
   program
