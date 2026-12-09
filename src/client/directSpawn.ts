@@ -1,16 +1,19 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
   CallResult,
   ExecutionBackend,
   ServerDef,
   ToolDef,
 } from "../core/types.js";
+import {
+  connectHttpWithFallback,
+  makeSse,
+  makeStreamable,
+} from "./httpTransport.js";
 
-// NOTE: No SSE transport yet. The legacy SSE client transport is deprecated
-// in the MCP spec; a server with an `http` transport always uses Streamable
-// HTTP here. SSE support (if ever needed) would be a separate transport kind.
+// HTTP servers are reached via Streamable HTTP with a one-time fallback to
+// legacy SSE (`GET /sse` + `POST /messages`); see `./httpTransport.js`.
 
 /** Constructor options for {@link DirectSpawnBackend}. */
 export interface DirectSpawnOptions {
@@ -165,47 +168,98 @@ export class DirectSpawnBackend implements ExecutionBackend {
     // One-shot backend: nothing is retained between operations.
   }
 
-  private async createTransport(server: ServerDef): Promise<StdioClientTransport | StreamableHTTPClientTransport> {
+  private async createTransport(server: ServerDef): Promise<StdioClientTransport> {
     const transport = server.transport;
-    if (transport.kind === "stdio") {
-      // Spawn the command as-is; never use a shell. Cross-platform process
-      // semantics (Windows quoting, PATHEXT/.cmd lookup) are delegated to
-      // the SDK, which spawns via cross-spawn with `shell: false`.
-      return new StdioClientTransport({
-        command: transport.command,
-        args: transport.args,
-        env: mergedEnv(transport.env),
-        cwd: transport.cwd,
-        stderr: "ignore",
-      });
+    if (transport.kind !== "stdio") {
+      throw new Error(
+        `mcp2cli: server "${server.id}": unsupported transport: ${transport.kind}`,
+      );
     }
-    if (transport.kind === "http") {
-      let url: URL;
+    // Spawn the command as-is; never use a shell. Cross-platform process
+    // semantics (Windows quoting, PATHEXT/.cmd lookup) are delegated to
+    // the SDK, which spawns via cross-spawn with `shell: false`.
+    return new StdioClientTransport({
+      command: transport.command,
+      args: transport.args,
+      env: mergedEnv(transport.env),
+      cwd: transport.cwd,
+      stderr: "ignore",
+    });
+  }
+
+  /**
+   * Parse the http URL for `server`. Never includes header values (may be
+   * secrets) in the error.
+   */
+  private httpUrl(server: ServerDef): URL {
+    const transport = server.transport;
+    if (transport.kind !== "http") {
+      throw new Error(`mcp2cli: server "${server.id}": not an http server`);
+    }
+    try {
+      return new URL(transport.url);
+    } catch {
+      throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
+    }
+  }
+
+  /**
+   * Static transport headers merged with fresh auth headers (auth wins on
+   * key conflicts). Values may be secrets: passed through, never logged.
+   */
+  private async httpHeaders(server: ServerDef): Promise<Record<string, string>> {
+    const transport = server.transport;
+    if (transport.kind !== "http") return {};
+    let authHeaders: Record<string, string> = {};
+    if (this.auth) {
       try {
-        url = new URL(transport.url);
-      } catch {
-        // Never include header values (may be secrets) in the error.
-        throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
+        authHeaders = await this.auth(server);
+      } catch (err) {
+        throw new Error(
+          `mcp2cli: server "${server.id}": auth failed: ${messageOf(err)}`,
+        );
       }
-      // Header values may contain secrets: pass through, never log.
-      // `auth` headers merge LAST so fresh tokens win over static config.
-      let authHeaders: Record<string, string> = {};
-      if (this.auth) {
-        try {
-          authHeaders = await this.auth(server);
-        } catch (err) {
-          throw new Error(
-            `mcp2cli: server "${server.id}": auth failed: ${messageOf(err)}`,
-          );
-        }
-      }
-      return new StreamableHTTPClientTransport(url, {
-        requestInit: { headers: { ...transport.headers, ...authHeaders } },
-      });
     }
-    const _exhaustive: never = transport;
-    throw new Error(
-      `mcp2cli: server "${server.id}": unsupported transport: ${JSON.stringify(_exhaustive)}`,
+    return { ...transport.headers, ...authHeaders };
+  }
+
+  /**
+   * HTTP variant of {@link withClient}: tries Streamable HTTP, then retries
+   * once with legacy SSE (fresh client per attempt). The op runs on the
+   * first connected client; the client is always closed afterwards.
+   */
+  private async withHttpClient<T>(
+    server: ServerDef,
+    opName: string,
+    op: (client: Client, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const url = this.httpUrl(server);
+    const headers = await this.httpHeaders(server);
+    const { signal, cancel } = withTimeout(this.timeoutMs);
+    try {
+      const client = await connectHttpWithFallback({
+        attempts: [() => makeStreamable(url, headers), () => makeSse(url, headers)],
+        makeClient: () => this.newClient(),
+        connect: (c, transport) =>
+          c.connect(transport, { signal, timeout: this.timeoutMs }),
+        timeoutMs: this.timeoutMs,
+        serverId: server.id,
+        opName,
+      });
+      try {
+        return await op(client, signal);
+      } finally {
+        await client.close().catch(() => {});
+      }
+    } finally {
+      cancel();
+    }
+  }
+
+  private newClient(): Client {
+    return new Client(
+      { name: this.clientName, version: this.clientVersion },
+      { capabilities: {} },
     );
   }
 
@@ -214,10 +268,10 @@ export class DirectSpawnBackend implements ExecutionBackend {
     opName: string,
     op: (client: Client, signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
-    const client = new Client(
-      { name: this.clientName, version: this.clientVersion },
-      { capabilities: {} },
-    );
+    if (server.transport.kind === "http") {
+      return this.withHttpClient(server, opName, op);
+    }
+    const client = this.newClient();
     const { signal, cancel } = withTimeout(this.timeoutMs);
     try {
       try {

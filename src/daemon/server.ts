@@ -29,6 +29,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createOAuthHeaderResolver } from "../auth/oauth.js";
+import {
+  connectHttpWithFallback,
+  makeSse,
+  makeStreamable,
+} from "../client/httpTransport.js";
 import { cacheDir, defaultFsContext } from "../core/paths.js";
 import type {
   CallResult,
@@ -507,6 +512,9 @@ class DaemonImpl {
   }
 
   private async connectFresh(server: ServerDef): Promise<ManagedClient> {
+    if (server.transport.kind === "http") {
+      return this.connectFreshHttp(server);
+    }
     const client = new Client(
       { name: this.clientName, version: this.clientVersion },
       { capabilities: {} },
@@ -514,23 +522,13 @@ class DaemonImpl {
     const { signal, cancel } = abortAfter(this.requestTimeoutMs);
     try {
       try {
-        let extraHeaders: Record<string, string> = {};
-        if (this.authResolver && server.transport.kind === "http") {
-          try {
-            extraHeaders = await this.authResolver(server);
-          } catch (err) {
-            throw new Error(
-              `mcp2cli: server "${server.id}": oauth: ${messageOf(err)}`,
-            );
-          }
-        }
-        await client.connect(this.createTransport(server, extraHeaders), {
+        await client.connect(this.createTransport(server), {
           signal,
           timeout: this.requestTimeoutMs,
         });
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("mcp2cli: ")) throw err;
-        // Never include env/header values — only the SDK error message.
+        // Never include env values — only the SDK error message.
         throw new Error(
           `mcp2cli: server "${server.id}": connect failed: ${messageOf(err)}`,
         );
@@ -539,6 +537,61 @@ class DaemonImpl {
     } catch (err) {
       await client.close().catch(() => {});
       throw err;
+    } finally {
+      cancel();
+    }
+  }
+
+  /**
+   * HTTP variant of {@link connectFresh}: resolves auth headers once, then
+   * tries Streamable HTTP and retries once with legacy SSE (fresh client per
+   * attempt). The persistent client is cached by `getClient` like stdio.
+   */
+  private async connectFreshHttp(server: ServerDef): Promise<ManagedClient> {
+    let extraHeaders: Record<string, string> = {};
+    if (this.authResolver && server.transport.kind === "http") {
+      try {
+        extraHeaders = await this.authResolver(server);
+      } catch (err) {
+        throw new Error(
+          `mcp2cli: server "${server.id}": oauth: ${messageOf(err)}`,
+        );
+      }
+    }
+    const transport = server.transport;
+    if (transport.kind !== "http") {
+      throw new Error(`mcp2cli: server "${server.id}": not an http server`);
+    }
+    let url: URL;
+    try {
+      url = new URL(transport.url);
+    } catch {
+      // Never include header values (may be secrets) in the error.
+      throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
+    }
+    // Header values may contain secrets: pass through, never log.
+    const headers = { ...transport.headers, ...extraHeaders };
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      const client = await connectHttpWithFallback({
+        attempts: [
+          () => this.createTransport(server, extraHeaders),
+          () => makeSse(url, headers),
+        ],
+        makeClient: () =>
+          new Client(
+            { name: this.clientName, version: this.clientVersion },
+            { capabilities: {} },
+          ),
+        connect: (client, transport) =>
+          client.connect(transport, {
+            signal,
+            timeout: this.requestTimeoutMs,
+          }),
+        timeoutMs: this.requestTimeoutMs,
+        serverId: server.id,
+      });
+      return { client, serverId: server.id };
     } finally {
       cancel();
     }
@@ -570,9 +623,7 @@ class DaemonImpl {
       }
       // Header values may contain secrets: pass through, never log.
       // Auth-resolved headers (e.g. OAuth Bearer) merge LAST.
-      return new StreamableHTTPClientTransport(url, {
-        requestInit: { headers: { ...transport.headers, ...extraHeaders } },
-      });
+      return makeStreamable(url, { ...transport.headers, ...extraHeaders });
     }
     const _exhaustive: never = transport;
     throw new Error(
