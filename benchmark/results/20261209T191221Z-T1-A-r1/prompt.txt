@@ -1,0 +1,4 @@
+List the 10 most recently CREATED open issues in microsoft/vscode. Write answer.json as {"issues":[{"number":N,"title":"..."}]} in that order.
+
+Work in the current directory. Write the file answer.json in the current directory. Do not print environment variables or secrets.
+Use the GitHub MCP tools available to you.

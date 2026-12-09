@@ -1,0 +1,4 @@
+Find the most recently updated OPEN pull request in microsoft/vscode whose title contains "test". Write answer.json as {"pr":N,"title":"...","author":"...","changed_files":F,"additions":A,"deletions":D} (get changed_files/additions/deletions from the PR details).
+
+Work in the current directory. Write the file answer.json in the current directory. Do not print environment variables or secrets.
+A skill named mcp2cli-github is available: load it with the skill tool first, then use `mcp2cli github <tool> ...` via the bash tool (run `mcp2cli github --help` or `mcp2cli github <tool> --help` if unsure).

@@ -1,0 +1,8 @@
+# Local secrets / generated mcp2cli state — never commit.
+.env
+.env.*
+!.env.example
+.mcp2cli-config/
+.mcp2cli-cache/
+.mcp2cli-work/
+.bin/

@@ -1,0 +1,1 @@
+A: native MCP (opencode mcp.servers.github, codemode:false, docker stdio GitHub MCP server, --read-only)

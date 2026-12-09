@@ -1,0 +1,4 @@
+Find the most recently updated OPEN pull request in microsoft/vscode whose title contains "test". Write answer.json as {"pr":N,"title":"...","author":"...","changed_files":F,"additions":A,"deletions":D} (get changed_files/additions/deletions from the PR details).
+
+Work in the current directory. Write the file answer.json in the current directory. Do not print environment variables or secrets.
+Use the GitHub MCP tools available to you.

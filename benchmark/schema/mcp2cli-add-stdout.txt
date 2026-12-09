@@ -1,0 +1,6 @@
+Added server "github".
+
+Next steps:
+  mcp2cli github --list
+  mcp2cli github get_commit --help
+  Skills written to /home/yami/mcp2cli-bench/mcp2cli/benchmark/.mcp2cli-config/skills/github/ (+ agent copy at .agents/skills/mcp2cli-github/)

@@ -1,0 +1,94 @@
+{
+  "task": "T1",
+  "pass": true,
+  "graded_at": "2026-12-09T19:13:26.350Z",
+  "expected": {
+    "issues": [
+      {
+        "number": 352810,
+        "title": "Integrated terminal spuriously kills a grandchild process with Ctrl+C (exit 130)"
+      },
+      {
+        "number": 352809,
+        "title": "Retire VS Code Local harness customization management"
+      },
+      {
+        "number": 352803,
+        "title": "Agent Host sandbox: pasted images are unreadable when the sandbox policy defines a read-only list"
+      },
+      {
+        "number": 352802,
+        "title": "AI's broken"
+      },
+      {
+        "number": 352800,
+        "title": "API proposal: Cross-window lock for extensions (`withLock`)"
+      },
+      {
+        "number": 352797,
+        "title": "BYOK gpt-6* custom endpoint fails in Agent Host: 'Unsupported tools[0] type tool_search' (request never reaches upstream)"
+      },
+      {
+        "number": 352793,
+        "title": "1.151.0 Endgame"
+      },
+      {
+        "number": 352789,
+        "title": "Explorer context menu loses \"Copy Path\" for a local file after editors are opened and closed"
+      },
+      {
+        "number": 352785,
+        "title": "Markdown editor: Task Progress widget renders gray in 2026 Dark theme"
+      },
+      {
+        "number": 352784,
+        "title": "Built-in OpenRouter provider should support regional API endpoints"
+      }
+    ]
+  },
+  "actual": {
+    "issues": [
+      {
+        "number": 352810,
+        "title": "Integrated terminal spuriously kills a grandchild process with Ctrl+C (exit 130)"
+      },
+      {
+        "number": 352809,
+        "title": "Retire VS Code Local harness customization management"
+      },
+      {
+        "number": 352803,
+        "title": "Agent Host sandbox: pasted images are unreadable when the sandbox policy defines a read-only list"
+      },
+      {
+        "number": 352802,
+        "title": "AI's broken"
+      },
+      {
+        "number": 352800,
+        "title": "API proposal: Cross-window lock for extensions (`withLock`)"
+      },
+      {
+        "number": 352797,
+        "title": "BYOK gpt-6* custom endpoint fails in Agent Host: 'Unsupported tools[0] type tool_search' (request never reaches upstream)"
+      },
+      {
+        "number": 352793,
+        "title": "1.151.0 Endgame"
+      },
+      {
+        "number": 352789,
+        "title": "Explorer context menu loses \"Copy Path\" for a local file after editors are opened and closed"
+      },
+      {
+        "number": 352785,
+        "title": "Markdown editor: Task Progress widget renders gray in 2026 Dark theme"
+      },
+      {
+        "number": 352784,
+        "title": "Built-in OpenRouter provider should support regional API endpoints"
+      }
+    ]
+  },
+  "diff": []
+}

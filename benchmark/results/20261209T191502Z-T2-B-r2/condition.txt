@@ -1,0 +1,1 @@
+B: mcp2cli CLI + generated skill (no MCP server in opencode config; skill at workspace/.opencode/skills/mcp2cli-github; mcp2cli on PATH via benchmark/.bin)

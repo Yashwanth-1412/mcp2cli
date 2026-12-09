@@ -1,0 +1,12 @@
+{
+  "mcp2cli_sha": "62b51cc838a4fec0b8a92d2919aabbd996840bda",
+  "mcp2cli_branch_at_first_setup": "bench/github-vscode-20261209",
+  "github_mcp_server_image": "ghcr.io/github/github-mcp-server:v2.3.0",
+  "github_mcp_server_digest": "ghcr.io/github/github-mcp-server@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6",
+  "opencode_version": "opencode v2.5.0",
+  "node_version": "v26.14.0",
+  "docker_version": "Docker version 28.5.1, build e180ab8",
+  "platform": "linux/x64",
+  "model": "openrouter/meta/muse-ember-1.1:free#medium",
+  "recorded_at": "2026-12-09T19:11:12.631Z"
+}
