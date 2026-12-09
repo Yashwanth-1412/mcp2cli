@@ -41,5 +41,16 @@
     "skills",
     "llm-tools"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yashwanth-1412/mcp2cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Yashwanth-1412/mcp2cli/issues"
+  },
+  "homepage": "https://github.com/Yashwanth-1412/mcp2cli#readme",
+  "publishConfig": {
+    "access": "public"
+  }
 }
