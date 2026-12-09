@@ -3,6 +3,11 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type {
   CallResult,
   ExecutionBackend,
+  GetPromptResult,
+  PromptDef,
+  ReadResourceResult,
+  ResourceDef,
+  ResourceTemplateDef,
   ServerDef,
   ToolDef,
 } from "../core/types.js";
@@ -168,6 +173,147 @@ export class DirectSpawnBackend implements ExecutionBackend {
     // One-shot backend: nothing is retained between operations.
   }
 
+  async listResources(server: ServerDef): Promise<ResourceDef[]> {
+    return this.withClient(server, "listResources", async (client, signal) => {
+      const resources: ResourceDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listResources"]>>;
+        try {
+          page = await client.listResources(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.timeoutMs,
+          });
+        } catch (err) {
+          throw new Error(
+            `mcp2cli: server "${server.id}": listResources failed: ${messageOf(err)}`,
+          );
+        }
+        for (const resource of page.resources) {
+          resources.push({
+            uri: resource.uri,
+            name: resource.name,
+            ...(resource.description !== undefined ? { description: resource.description } : {}),
+            ...(resource.mimeType !== undefined ? { mimeType: resource.mimeType } : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return resources;
+    });
+  }
+
+  async listResourceTemplates(server: ServerDef): Promise<ResourceTemplateDef[]> {
+    return this.withClient(server, "listResourceTemplates", async (client, signal) => {
+      const templates: ResourceTemplateDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listResourceTemplates"]>>;
+        try {
+          page = await client.listResourceTemplates(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.timeoutMs,
+          });
+        } catch (err) {
+          throw new Error(
+            `mcp2cli: server "${server.id}": listResourceTemplates failed: ${messageOf(err)}`,
+          );
+        }
+        for (const template of page.resourceTemplates) {
+          templates.push({
+            uriTemplate: template.uriTemplate,
+            name: template.name,
+            ...(template.description !== undefined
+              ? { description: template.description }
+              : {}),
+            ...(template.mimeType !== undefined ? { mimeType: template.mimeType } : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return templates;
+    });
+  }
+
+  async readResource(server: ServerDef, uri: string): Promise<ReadResourceResult> {
+    return this.withClient(server, `readResource "${uri}"`, async (client, signal) => {
+      let raw: Awaited<ReturnType<Client["readResource"]>>;
+      try {
+        raw = await client.readResource({ uri }, {
+          signal,
+          timeout: this.timeoutMs,
+        });
+      } catch (err) {
+        throw new Error(
+          `mcp2cli: server "${server.id}": readResource "${uri}" failed: ${messageOf(err)}`,
+        );
+      }
+      return { contents: Array.isArray(raw.contents) ? [...raw.contents] : [] };
+    });
+  }
+
+  async listPrompts(server: ServerDef): Promise<PromptDef[]> {
+    return this.withClient(server, "listPrompts", async (client, signal) => {
+      const prompts: PromptDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listPrompts"]>>;
+        try {
+          page = await client.listPrompts(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.timeoutMs,
+          });
+        } catch (err) {
+          throw new Error(
+            `mcp2cli: server "${server.id}": listPrompts failed: ${messageOf(err)}`,
+          );
+        }
+        for (const prompt of page.prompts) {
+          prompts.push({
+            name: prompt.name,
+            ...(prompt.description !== undefined ? { description: prompt.description } : {}),
+            ...(prompt.arguments !== undefined
+              ? {
+                  arguments: prompt.arguments.map((arg) => ({
+                    name: arg.name,
+                    ...(arg.description !== undefined ? { description: arg.description } : {}),
+                    ...(arg.required !== undefined ? { required: arg.required } : {}),
+                  })),
+                }
+              : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return prompts;
+    });
+  }
+
+  async getPrompt(
+    server: ServerDef,
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<GetPromptResult> {
+    return this.withClient(server, `getPrompt "${name}"`, async (client, signal) => {
+      let raw: Awaited<ReturnType<Client["getPrompt"]>>;
+      try {
+        raw = await client.getPrompt({ name, arguments: toStringArgs(args) }, {
+          signal,
+          timeout: this.timeoutMs,
+        });
+      } catch (err) {
+        throw new Error(
+          `mcp2cli: server "${server.id}": getPrompt "${name}" failed: ${messageOf(err)}`,
+        );
+      }
+      const result: GetPromptResult = {
+        messages: Array.isArray(raw.messages) ? [...raw.messages] : [],
+      };
+      if (raw.description !== undefined) result.description = raw.description;
+      return result;
+    });
+  }
+
   private async createTransport(server: ServerDef): Promise<StdioClientTransport> {
     const transport = server.transport;
     if (transport.kind !== "stdio") {
@@ -300,4 +446,17 @@ export class DirectSpawnBackend implements ExecutionBackend {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** MCP prompt arguments are string-valued; coerce passthrough args. */
+function toStringArgs(
+  args: Record<string, unknown> | undefined,
+): Record<string, string> | undefined {
+  if (args === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) continue;
+    out[key] = typeof value === "string" ? value : String(value);
+  }
+  return out;
 }

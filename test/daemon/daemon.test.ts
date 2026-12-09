@@ -186,6 +186,41 @@ describe("daemon single-instance", () => {
   }, TIMEOUT);
 });
 
+describe("daemon resources/prompts", () => {
+  it("lists, reads, and renders prompts over the in-process daemon", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+    try {
+      const resources = await backend.listResources(fixtureServer());
+      expect(resources.map((r) => r.uri)).toContain("fixture://hello");
+
+      const templates = await backend.listResourceTemplates(fixtureServer());
+      expect(templates.map((t) => t.uriTemplate)).toContain("fixture://echo/{text}");
+
+      const read = await backend.readResource(fixtureServer(), "fixture://hello");
+      expect(read.contents).toHaveLength(1);
+      expect(read.contents[0]).toMatchObject({
+        uri: "fixture://hello",
+        text: "hello from fixture",
+      });
+
+      const prompts = await backend.listPrompts(fixtureServer());
+      expect(prompts.map((p) => p.name)).toContain("summarize");
+
+      const prompt = await backend.getPrompt(fixtureServer(), "summarize", { text: "hi" });
+      expect(JSON.stringify(prompt.messages)).toContain("Summarize: hi");
+    } finally {
+      await backend.dispose();
+    }
+  }, TIMEOUT);
+});
+
 describe("DaemonBackend fallback", () => {
   it("throws a daemon error without fallback when unreachable", async () => {
     const ctx = await makeTempCtx();

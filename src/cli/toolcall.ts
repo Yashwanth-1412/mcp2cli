@@ -72,7 +72,7 @@ export async function ensureSchemaCache(
   }
 }
 
-/** Server-level dispatch: `mcp2cli <server> [--list|--search|--help]`. */
+/** Server-level dispatch: `mcp2cli <server> [--list|--search|--help|resources|prompts]`. */
 export async function runServerLevel(
   ctx: FsContext,
   io: CliIo,
@@ -80,7 +80,16 @@ export async function runServerLevel(
   args: string[],
 ): Promise<number> {
   const cache = await ensureSchemaCache(ctx, server);
-  const [first, second] = args;
+  const [first, second, ...rest] = args;
+  // NOTE: "resources" / "prompts" take precedence over a real tool with the
+  // same name. A server that literally advertises a tool called "resources"
+  // (or "prompts") cannot be reached by name; use the subcommands below.
+  if (first === "resources") {
+    return runResources(ctx, io, server, second, rest);
+  }
+  if (first === "prompts") {
+    return runPrompts(ctx, io, server, second, rest);
+  }
   if (first === undefined || first === "--list") {
     for (const tool of [...cache.tools].sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
@@ -111,6 +120,254 @@ export async function runServerLevel(
       `(run \`mcp2cli ${server.id} --list\` to see available tools)`,
     2,
   );
+}
+
+/** Parse repeatable `--arg k=v` prompt arguments (split on the first `=`). */
+function parsePromptArgs(rawArgs: string[]): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  let i = 0;
+  while (i < rawArgs.length) {
+    const token = rawArgs[i]!;
+    let value: string | undefined;
+    if (token === "--arg") {
+      const next = rawArgs[i + 1];
+      if (next === undefined) throw new CliError("flag --arg: expects a value (k=v)");
+      value = next;
+      i += 2;
+    } else if (token.startsWith("--arg=")) {
+      value = token.slice("--arg=".length);
+      i += 1;
+    } else {
+      throw new CliError(`unknown flag ${JSON.stringify(token)} (see \`--help\`)`);
+    }
+    const eq = value.indexOf("=");
+    if (eq < 0) {
+      throw new CliError(`flag --arg: expects k=v, got ${JSON.stringify(value)}`);
+    }
+    args[value.slice(0, eq)] = value.slice(eq + 1);
+  }
+  return args;
+}
+
+function emitJson(io: CliIo, value: unknown): string {
+  const text = formatValue(value, { pretty: stdoutIsTTY(io) });
+  io.stdout(`${text}\n`);
+  return text;
+}
+
+async function runResources(
+  ctx: FsContext,
+  io: CliIo,
+  server: ServerDef,
+  second: string | undefined,
+  rest: string[],
+): Promise<number> {
+  const backend = createBackend(ctx);
+  const expanded = expandedResolvedServer(ctx, server);
+  try {
+    if (second === undefined) {
+      if (typeof backend.listResources !== "function" || typeof backend.listResourceTemplates !== "function") {
+        throw new CliError(
+          `mcp2cli: server "${server.id}" does not support resources (backend lacks listResources)`,
+          1,
+        );
+      }
+      const startedAt = Date.now();
+      try {
+        const [resources, templates] = await Promise.all([
+          backend.listResources(expanded),
+          backend.listResourceTemplates(expanded),
+        ]);
+        const text = emitJson(io, { resources, templates });
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "resources/list",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: Buffer.byteLength(text, "utf8"),
+          truncated: false,
+          ok: true,
+        });
+        return 0;
+      } catch (error) {
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "resources/list",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: 0,
+          truncated: false,
+          ok: false,
+          error: messageOf(error),
+        });
+        throw new CliError(messageOf(error), 1);
+      }
+    }
+    if (second === "templates") {
+      if (rest.length > 0) {
+        throw new CliError(`usage: mcp2cli ${server.id} resources templates`);
+      }
+      if (typeof backend.listResourceTemplates !== "function") {
+        throw new CliError(
+          `mcp2cli: server "${server.id}" does not support resources (backend lacks listResourceTemplates)`,
+          1,
+        );
+      }
+      const startedAt = Date.now();
+      try {
+        const templates = await backend.listResourceTemplates(expanded);
+        const text = emitJson(io, { templates });
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "resources/templates",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: Buffer.byteLength(text, "utf8"),
+          truncated: false,
+          ok: true,
+        });
+        return 0;
+      } catch (error) {
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "resources/templates",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: 0,
+          truncated: false,
+          ok: false,
+          error: messageOf(error),
+        });
+        throw new CliError(messageOf(error), 1);
+      }
+    }
+    if (rest.length > 0) {
+      throw new CliError(`usage: mcp2cli ${server.id} resources [<uri> | templates]`);
+    }
+    if (typeof backend.readResource !== "function") {
+      throw new CliError(
+        `mcp2cli: server "${server.id}" does not support resources (backend lacks readResource)`,
+        1,
+      );
+    }
+    const uri = second;
+    const startedAt = Date.now();
+    const requestBytes = Buffer.byteLength(JSON.stringify({ uri }), "utf8");
+    try {
+      const result = await backend.readResource(expanded, uri);
+      const text = emitJson(io, result);
+      await recordCall(ctx, {
+        serverId: server.id,
+        tool: "resources/read",
+        durationMs: Date.now() - startedAt,
+        requestBytes,
+        responseBytes: Buffer.byteLength(text, "utf8"),
+        truncated: false,
+        ok: true,
+      });
+      return 0;
+    } catch (error) {
+      await recordCall(ctx, {
+        serverId: server.id,
+        tool: "resources/read",
+        durationMs: Date.now() - startedAt,
+        requestBytes,
+        responseBytes: 0,
+        truncated: false,
+        ok: false,
+        error: messageOf(error),
+      });
+      throw new CliError(messageOf(error), 1);
+    }
+  } finally {
+    await backend.dispose();
+  }
+}
+
+async function runPrompts(
+  ctx: FsContext,
+  io: CliIo,
+  server: ServerDef,
+  second: string | undefined,
+  rest: string[],
+): Promise<number> {
+  const backend = createBackend(ctx);
+  const expanded = expandedResolvedServer(ctx, server);
+  try {
+    if (second === undefined) {
+      if (typeof backend.listPrompts !== "function") {
+        throw new CliError(
+          `mcp2cli: server "${server.id}" does not support prompts (backend lacks listPrompts)`,
+          1,
+        );
+      }
+      const startedAt = Date.now();
+      try {
+        const prompts = await backend.listPrompts(expanded);
+        const text = emitJson(io, { prompts });
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "prompts/list",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: Buffer.byteLength(text, "utf8"),
+          truncated: false,
+          ok: true,
+        });
+        return 0;
+      } catch (error) {
+        await recordCall(ctx, {
+          serverId: server.id,
+          tool: "prompts/list",
+          durationMs: Date.now() - startedAt,
+          requestBytes: 0,
+          responseBytes: 0,
+          truncated: false,
+          ok: false,
+          error: messageOf(error),
+        });
+        throw new CliError(messageOf(error), 1);
+      }
+    }
+    if (typeof backend.getPrompt !== "function") {
+      throw new CliError(
+        `mcp2cli: server "${server.id}" does not support prompts (backend lacks getPrompt)`,
+        1,
+      );
+    }
+    // No local validation: missing required args are still sent; the server validates.
+    const promptArgs = parsePromptArgs(rest);
+    const startedAt = Date.now();
+    const requestBytes = Buffer.byteLength(JSON.stringify(promptArgs), "utf8");
+    try {
+      const result = await backend.getPrompt(expanded, second, promptArgs);
+      const text = emitJson(io, result);
+      await recordCall(ctx, {
+        serverId: server.id,
+        tool: "prompts/get",
+        durationMs: Date.now() - startedAt,
+        requestBytes,
+        responseBytes: Buffer.byteLength(text, "utf8"),
+        truncated: false,
+        ok: true,
+      });
+      return 0;
+    } catch (error) {
+      await recordCall(ctx, {
+        serverId: server.id,
+        tool: "prompts/get",
+        durationMs: Date.now() - startedAt,
+        requestBytes,
+        responseBytes: 0,
+        truncated: false,
+        ok: false,
+        error: messageOf(error),
+      });
+      throw new CliError(messageOf(error), 1);
+    }
+  } finally {
+    await backend.dispose();
+  }
 }
 
 /** Execute `mcp2cli <server> <tool> [flags]`. Returns the process exit code. */

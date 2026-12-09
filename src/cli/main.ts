@@ -223,6 +223,11 @@ export async function main(
           if (second === undefined || second.startsWith("-") || isServerFlag(second)) {
             return await runServerLevel(ctx, io, server, second === undefined ? [] : [second, ...rest]);
           }
+          // resources/prompts subcommands take precedence over a cached tool
+          // with the same name (documented in runServerLevel).
+          if (second === "resources" || second === "prompts") {
+            return await runServerLevel(ctx, io, server, [second, ...rest]);
+          }
           return await runToolCall(ctx, io, server, second, rest);
         } catch (error) {
           return cliErrorToExit(io, error);

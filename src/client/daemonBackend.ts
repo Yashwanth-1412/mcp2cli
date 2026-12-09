@@ -22,6 +22,11 @@ import type {
   CallResult,
   ExecutionBackend,
   FsContext,
+  GetPromptResult,
+  PromptDef,
+  ReadResourceResult,
+  ResourceDef,
+  ResourceTemplateDef,
   ServerDef,
   ToolDef,
 } from "../core/types.js";
@@ -152,6 +157,68 @@ export class DaemonBackend implements ExecutionBackend {
     }
   }
 
+  async listResources(server: ServerDef): Promise<ResourceDef[]> {
+    try {
+      return await this.send<ResourceDef[]>("listResources", server);
+    } catch (err) {
+      if (this.fallbackToDirectSpawn && err instanceof DaemonUnavailableError) {
+        return this.directListResources(server);
+      }
+      throw err;
+    }
+  }
+
+  async listResourceTemplates(server: ServerDef): Promise<ResourceTemplateDef[]> {
+    try {
+      return await this.send<ResourceTemplateDef[]>("listResourceTemplates", server);
+    } catch (err) {
+      if (this.fallbackToDirectSpawn && err instanceof DaemonUnavailableError) {
+        return this.directListResourceTemplates(server);
+      }
+      throw err;
+    }
+  }
+
+  async readResource(server: ServerDef, uri: string): Promise<ReadResourceResult> {
+    try {
+      return await this.send<ReadResourceResult>("readResource", server, { uri });
+    } catch (err) {
+      if (this.fallbackToDirectSpawn && err instanceof DaemonUnavailableError) {
+        return this.directReadResource(server, uri);
+      }
+      throw err;
+    }
+  }
+
+  async listPrompts(server: ServerDef): Promise<PromptDef[]> {
+    try {
+      return await this.send<PromptDef[]>("listPrompts", server);
+    } catch (err) {
+      if (this.fallbackToDirectSpawn && err instanceof DaemonUnavailableError) {
+        return this.directListPrompts(server);
+      }
+      throw err;
+    }
+  }
+
+  async getPrompt(
+    server: ServerDef,
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<GetPromptResult> {
+    try {
+      return await this.send<GetPromptResult>("getPrompt", server, {
+        name,
+        promptArgs: args,
+      });
+    } catch (err) {
+      if (this.fallbackToDirectSpawn && err instanceof DaemonUnavailableError) {
+        return this.directGetPrompt(server, name, args);
+      }
+      throw err;
+    }
+  }
+
   async dispose(): Promise<void> {
     // The daemon is shared across backends; nothing per-instance to tear down.
   }
@@ -191,10 +258,60 @@ export class DaemonBackend implements ExecutionBackend {
     return this.directBackend;
   }
 
+  private directListResources(server: ServerDef): Promise<ResourceDef[]> {
+    const direct = this.direct();
+    if (!direct.listResources) {
+      throw new DaemonUnavailableError("mcp2cli: daemon: listResources not supported");
+    }
+    return direct.listResources(server);
+  }
+
+  private directListResourceTemplates(server: ServerDef): Promise<ResourceTemplateDef[]> {
+    const direct = this.direct();
+    if (!direct.listResourceTemplates) {
+      throw new DaemonUnavailableError("mcp2cli: daemon: listResourceTemplates not supported");
+    }
+    return direct.listResourceTemplates(server);
+  }
+
+  private directReadResource(server: ServerDef, uri: string): Promise<ReadResourceResult> {
+    const direct = this.direct();
+    if (!direct.readResource) {
+      throw new DaemonUnavailableError("mcp2cli: daemon: readResource not supported");
+    }
+    return direct.readResource(server, uri);
+  }
+
+  private directListPrompts(server: ServerDef): Promise<PromptDef[]> {
+    const direct = this.direct();
+    if (!direct.listPrompts) {
+      throw new DaemonUnavailableError("mcp2cli: daemon: listPrompts not supported");
+    }
+    return direct.listPrompts(server);
+  }
+
+  private directGetPrompt(
+    server: ServerDef,
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<GetPromptResult> {
+    const direct = this.direct();
+    if (!direct.getPrompt) {
+      throw new DaemonUnavailableError("mcp2cli: daemon: getPrompt not supported");
+    }
+    return direct.getPrompt(server, name, args);
+  }
+
   private async send<T>(
     op: DaemonOp,
     server: ServerDef,
-    extra?: { tool?: string; args?: Record<string, unknown> },
+    extra?: {
+      tool?: string;
+      args?: Record<string, unknown>;
+      uri?: string;
+      name?: string;
+      promptArgs?: Record<string, unknown>;
+    },
   ): Promise<T> {
     const { token } = await this.ensureDaemon();
     let response: DaemonResponse;

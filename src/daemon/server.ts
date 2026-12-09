@@ -38,6 +38,11 @@ import { cacheDir, defaultFsContext } from "../core/paths.js";
 import type {
   CallResult,
   FsContext,
+  GetPromptResult,
+  PromptDef,
+  ReadResourceResult,
+  ResourceDef,
+  ResourceTemplateDef,
   ServerDef,
   ToolDef,
 } from "../core/types.js";
@@ -50,7 +55,16 @@ const DEFAULT_CLIENT_VERSION = "0.1.0";
 const PROBE_TIMEOUT_MS = 2000;
 
 /** Operations supported by the daemon protocol. */
-export type DaemonOp = "ping" | "listTools" | "callTool" | "shutdown";
+export type DaemonOp =
+  | "ping"
+  | "listTools"
+  | "callTool"
+  | "listResources"
+  | "listResourceTemplates"
+  | "readResource"
+  | "listPrompts"
+  | "getPrompt"
+  | "shutdown";
 
 /** One newline-delimited JSON request sent to the daemon. */
 export interface DaemonRequest {
@@ -60,6 +74,12 @@ export interface DaemonRequest {
   server?: ServerDef;
   tool?: string;
   args?: Record<string, unknown>;
+  /** Resource URI for `readResource`. */
+  uri?: string;
+  /** Prompt name for `getPrompt`. */
+  name?: string;
+  /** Prompt arguments for `getPrompt`. */
+  promptArgs?: Record<string, unknown>;
 }
 
 /** One newline-delimited JSON response from the daemon. */
@@ -443,6 +463,30 @@ class DaemonImpl {
         if (!req.tool) throw new Error("mcp2cli: daemon: callTool requires tool");
         return this.callTool(req.server, req.tool, req.args ?? {});
       }
+      case "listResources": {
+        if (!req.server) throw new Error("mcp2cli: daemon: listResources requires server");
+        return this.listResources(req.server);
+      }
+      case "listResourceTemplates": {
+        if (!req.server) {
+          throw new Error("mcp2cli: daemon: listResourceTemplates requires server");
+        }
+        return this.listResourceTemplates(req.server);
+      }
+      case "readResource": {
+        if (!req.server) throw new Error("mcp2cli: daemon: readResource requires server");
+        if (!req.uri) throw new Error("mcp2cli: daemon: readResource requires uri");
+        return this.readResource(req.server, req.uri);
+      }
+      case "listPrompts": {
+        if (!req.server) throw new Error("mcp2cli: daemon: listPrompts requires server");
+        return this.listPrompts(req.server);
+      }
+      case "getPrompt": {
+        if (!req.server) throw new Error("mcp2cli: daemon: getPrompt requires server");
+        if (!req.name) throw new Error("mcp2cli: daemon: getPrompt requires name");
+        return this.getPrompt(req.server, req.name, req.promptArgs);
+      }
       default:
         throw new Error(`mcp2cli: daemon: unknown op: ${String(req.op)}`);
     }
@@ -701,10 +745,191 @@ class DaemonImpl {
       cancel();
     }
   }
+
+  private async listResources(server: ServerDef): Promise<ResourceDef[]> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      const resources: ResourceDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listResources"]>>;
+        try {
+          page = await client.listResources(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.requestTimeoutMs,
+          });
+        } catch (err) {
+          await this.dropClient(server);
+          throw new Error(
+            `mcp2cli: server "${server.id}": listResources failed: ${messageOf(err)}`,
+          );
+        }
+        for (const resource of page.resources) {
+          resources.push({
+            uri: resource.uri,
+            name: resource.name,
+            ...(resource.description !== undefined
+              ? { description: resource.description }
+              : {}),
+            ...(resource.mimeType !== undefined ? { mimeType: resource.mimeType } : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return resources;
+    } finally {
+      cancel();
+    }
+  }
+
+  private async listResourceTemplates(server: ServerDef): Promise<ResourceTemplateDef[]> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      const templates: ResourceTemplateDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listResourceTemplates"]>>;
+        try {
+          page = await client.listResourceTemplates(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.requestTimeoutMs,
+          });
+        } catch (err) {
+          await this.dropClient(server);
+          throw new Error(
+            `mcp2cli: server "${server.id}": listResourceTemplates failed: ${messageOf(err)}`,
+          );
+        }
+        for (const template of page.resourceTemplates) {
+          templates.push({
+            uriTemplate: template.uriTemplate,
+            name: template.name,
+            ...(template.description !== undefined
+              ? { description: template.description }
+              : {}),
+            ...(template.mimeType !== undefined ? { mimeType: template.mimeType } : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return templates;
+    } finally {
+      cancel();
+    }
+  }
+
+  private async readResource(server: ServerDef, uri: string): Promise<ReadResourceResult> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      let raw: Awaited<ReturnType<Client["readResource"]>>;
+      try {
+        raw = await client.readResource({ uri }, {
+          signal,
+          timeout: this.requestTimeoutMs,
+        });
+      } catch (err) {
+        await this.dropClient(server);
+        throw new Error(
+          `mcp2cli: server "${server.id}": readResource "${uri}" failed: ${messageOf(err)}`,
+        );
+      }
+      return { contents: Array.isArray(raw.contents) ? [...raw.contents] : [] };
+    } finally {
+      cancel();
+    }
+  }
+
+  private async listPrompts(server: ServerDef): Promise<PromptDef[]> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      const prompts: PromptDef[] = [];
+      let cursor: string | undefined;
+      do {
+        let page: Awaited<ReturnType<Client["listPrompts"]>>;
+        try {
+          page = await client.listPrompts(cursor ? { cursor } : undefined, {
+            signal,
+            timeout: this.requestTimeoutMs,
+          });
+        } catch (err) {
+          await this.dropClient(server);
+          throw new Error(
+            `mcp2cli: server "${server.id}": listPrompts failed: ${messageOf(err)}`,
+          );
+        }
+        for (const prompt of page.prompts) {
+          prompts.push({
+            name: prompt.name,
+            ...(prompt.description !== undefined ? { description: prompt.description } : {}),
+            ...(prompt.arguments !== undefined
+              ? {
+                  arguments: prompt.arguments.map((arg) => ({
+                    name: arg.name,
+                    ...(arg.description !== undefined ? { description: arg.description } : {}),
+                    ...(arg.required !== undefined ? { required: arg.required } : {}),
+                  })),
+                }
+              : {}),
+          });
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return prompts;
+    } finally {
+      cancel();
+    }
+  }
+
+  private async getPrompt(
+    server: ServerDef,
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<GetPromptResult> {
+    const client = await this.getClient(server);
+    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    try {
+      let raw: Awaited<ReturnType<Client["getPrompt"]>>;
+      try {
+        raw = await client.getPrompt({ name, arguments: toStringArgs(args) }, {
+          signal,
+          timeout: this.requestTimeoutMs,
+        });
+      } catch (err) {
+        await this.dropClient(server);
+        throw new Error(
+          `mcp2cli: server "${server.id}": getPrompt "${name}" failed: ${messageOf(err)}`,
+        );
+      }
+      const result: GetPromptResult = {
+        messages: Array.isArray(raw.messages) ? [...raw.messages] : [],
+      };
+      if (raw.description !== undefined) result.description = raw.description;
+      return result;
+    } finally {
+      cancel();
+    }
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** MCP prompt arguments are string-valued; coerce passthrough args. */
+function toStringArgs(
+  args: Record<string, unknown> | undefined,
+): Record<string, string> | undefined {
+  if (args === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) continue;
+    out[key] = typeof value === "string" ? value : String(value);
+  }
+  return out;
 }
 
 /**

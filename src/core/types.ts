@@ -91,6 +91,50 @@ export interface CallResult {
   isError: boolean;
 }
 
+/** One resource as advertised by an MCP server (`resources/list` entry). */
+export interface ResourceDef {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** One resource template as advertised by an MCP server. */
+export interface ResourceTemplateDef {
+  uriTemplate: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** One argument accepted by an MCP prompt. */
+export interface PromptArgumentDef {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+/** One prompt as advertised by an MCP server (`prompts/list` entry). */
+export interface PromptDef {
+  name: string;
+  description?: string;
+  arguments?: PromptArgumentDef[];
+}
+
+/** One prompt message: passthrough object, never interpreted locally. */
+export type PromptMessage = unknown;
+
+/** Result of an MCP `resources/read`: contents passthrough. */
+export interface ReadResourceResult {
+  contents: unknown[];
+}
+
+/** Result of an MCP `prompts/get`: description plus passthrough messages. */
+export interface GetPromptResult {
+  description?: string;
+  messages: PromptMessage[];
+}
+
 /**
  * Pluggable execution layer. v0.1 ships DirectSpawnBackend; an auto-idle
  * DaemonBackend implements the same interface in v1.0. The CLI, schema
@@ -104,6 +148,15 @@ export interface ExecutionBackend {
     args: Record<string, unknown>,
   ): Promise<CallResult>;
   dispose(): Promise<void>;
+  listResources?(server: ServerDef): Promise<ResourceDef[]>;
+  listResourceTemplates?(server: ServerDef): Promise<ResourceTemplateDef[]>;
+  readResource?(server: ServerDef, uri: string): Promise<ReadResourceResult>;
+  listPrompts?(server: ServerDef): Promise<PromptDef[]>;
+  getPrompt?(
+    server: ServerDef,
+    name: string,
+    args?: Record<string, unknown>,
+  ): Promise<GetPromptResult>;
 }
 
 /**

@@ -429,6 +429,8 @@ export function serverHelpText(
   const lines = [
     `Usage: mcp2cli ${serverId} <tool> [options]`,
     `       mcp2cli ${serverId} --list | --search <query>`,
+    `       mcp2cli ${serverId} resources [templates | <uri>]`,
+    `       mcp2cli ${serverId} prompts [<name> [--arg k=v ...]]`,
     "",
     `Server "${serverId}" exposes ${tools.length} tool${tools.length === 1 ? "" : "s"}:`,
     "",

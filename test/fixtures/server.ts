@@ -3,7 +3,12 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
 export const SERVER_NAME = "mcp2cli-fixture";
@@ -99,12 +104,77 @@ function sleep(ms: number): Promise<void> {
 export function createFixtureServer(): Server {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {}, resources: {}, prompts: {} } },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: TOOLS,
   }));
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: [
+      {
+        uri: "fixture://hello",
+        name: "Hello",
+        mimeType: "text/plain",
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+    resourceTemplates: [
+      {
+        uriTemplate: "fixture://echo/{text}",
+        name: "Echo",
+        mimeType: "text/plain",
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri;
+    if (uri === "fixture://hello") {
+      return {
+        contents: [
+          { uri, mimeType: "text/plain", text: "hello from fixture" },
+        ],
+      };
+    }
+    const prefix = "fixture://echo/";
+    if (uri.startsWith(prefix)) {
+      const segment = uri.slice(prefix.length);
+      return {
+        contents: [{ uri, mimeType: "text/plain", text: segment }],
+      };
+    }
+    throw new Error(`Unknown resource: ${uri}`);
+  });
+
+  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: [
+      {
+        name: "summarize",
+        description: "Summarize the given text.",
+        arguments: [{ name: "text", description: "Text to summarize.", required: true }],
+      },
+    ],
+  }));
+
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const name = request.params.name;
+    if (name !== "summarize") throw new Error(`Unknown prompt: ${name}`);
+    const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+    const text = args["text"];
+    if (typeof text !== "string") {
+      throw new Error("Missing required argument: text");
+    }
+    return {
+      description: "Summarize the given text.",
+      messages: [
+        { role: "user", content: { type: "text", text: `Summarize: ${text}` } },
+      ],
+    };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const name = request.params.name;
