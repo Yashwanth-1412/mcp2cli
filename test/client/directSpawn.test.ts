@@ -100,4 +100,32 @@ describe("DirectSpawnBackend error paths", () => {
     await expect(backend.dispose()).resolves.toBeUndefined();
     await expect(backend.dispose()).resolves.toBeUndefined();
   });
+
+  it("connect failure includes the server stderr tail", async () => {
+    const backend = new DirectSpawnBackend({ timeoutMs: 3000 });
+    const server: ServerDef = {
+      ...stdioServer(process.execPath),
+      id: "stderr-server",
+      name: "stderr server",
+      transport: {
+        kind: "stdio",
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stderr.write('stderr-boom-marker\\n'); setInterval(() => {}, 10000);",
+        ],
+        env: {},
+      },
+    };
+    const err = await backend
+      .listTools(server)
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("--- server stderr (tail) ---");
+    expect((err as Error).message).toContain("stderr-boom-marker");
+    await backend.dispose();
+  });
 });

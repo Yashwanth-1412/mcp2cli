@@ -49,6 +49,29 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_CLIENT_NAME = "mcp2cli";
 const DEFAULT_CLIENT_VERSION = "0.1.0";
 
+/** Rolling stderr capture window (chars) kept per spawned server process. */
+const STDERR_TAIL_CHARS = 4096;
+/** Max stderr tail chars appended to connect-failure errors. */
+const STDERR_TAIL_REPORT_CHARS = 2048;
+
+/**
+ * Resolve the per-operation timeout: an explicit value wins, otherwise
+ * `MCP2CLI_TIMEOUT_MS` (a positive integer) from the given env, else 30s.
+ * Exported for reuse (daemon backend) and testing.
+ */
+export function resolveTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+  explicit?: number,
+): number {
+  if (explicit !== undefined) return explicit;
+  const raw = env.MCP2CLI_TIMEOUT_MS;
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_TIMEOUT_MS;
+}
+
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -93,7 +116,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
   private readonly auth?: (server: ServerDef) => Promise<Record<string, string>>;
 
   constructor(opts: DirectSpawnOptions = {}) {
-    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeoutMs = resolveTimeoutMs(process.env, opts.timeoutMs);
     this.clientName = opts.clientName ?? DEFAULT_CLIENT_NAME;
     this.clientVersion = opts.clientVersion ?? DEFAULT_CLIENT_VERSION;
     this.auth = opts.auth;
@@ -329,7 +352,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
       args: transport.args,
       env: mergedEnv(transport.env),
       cwd: transport.cwd,
-      stderr: "ignore",
+      stderr: "pipe",
     });
   }
 
@@ -419,9 +442,21 @@ export class DirectSpawnBackend implements ExecutionBackend {
     }
     const client = this.newClient();
     const { signal, cancel } = withTimeout(this.timeoutMs);
+    let transport: StdioClientTransport | undefined;
+    let stderrTail = "";
     try {
+      transport = await this.createTransport(server);
+      // Rolling capture of the server's stderr (pipe mode): attached before
+      // connect so early startup errors are not lost. Never emitted on
+      // success — only appended to connect-failure errors below.
+      const stderrStream = transport.stderr;
+      if (stderrStream) {
+        stderrStream.on("data", (chunk: unknown) => {
+          stderrTail = `${stderrTail}${String(chunk)}`.slice(-STDERR_TAIL_CHARS);
+        });
+      }
       try {
-        await client.connect(await this.createTransport(server), {
+        await client.connect(transport, {
           signal,
           timeout: this.timeoutMs,
         });
@@ -429,9 +464,12 @@ export class DirectSpawnBackend implements ExecutionBackend {
         // createTransport errors already carry server context; avoid
         // double-wrapping them.
         if (err instanceof Error && err.message.startsWith("mcp2cli: ")) throw err;
-        // Never include env/header values — only the SDK error message.
+        // Never include env/header values — only the SDK error message, plus
+        // the server's recent stderr tail (often the real startup error).
+        const tail = stderrTail.trim().slice(-STDERR_TAIL_REPORT_CHARS);
+        const suffix = tail ? `\n--- server stderr (tail) ---\n${tail}` : "";
         throw new Error(
-          `mcp2cli: server "${server.id}": ${opName}: connect failed: ${messageOf(err)}`,
+          `mcp2cli: server "${server.id}": ${opName}: connect failed: ${messageOf(err)}${suffix}`,
         );
       }
       return await op(client, signal);

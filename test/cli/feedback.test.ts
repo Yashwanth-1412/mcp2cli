@@ -326,3 +326,87 @@ describe("list compaction", () => {
     expect(ioVerbose.outText()).toContain("Tool number 59");
   });
 });
+
+describe("--timeout flag", () => {
+  it(
+    "slow_tool --ms 2000 --timeout 100 exits nonzero quickly",
+    async () => {
+      const { ctx } = makeCtx({ MCP2CLI_DAEMON: "off" });
+      seedRegistry(ctx);
+      // Pre-seed the schema cache so no probe spawn counts toward the clock.
+      saveSchemaCache(ctx, "fixture", [
+        {
+          name: "slow_tool",
+          description: "Wait for ms milliseconds, then return ok.",
+          inputSchema: {
+            type: "object",
+            properties: { ms: { type: "number" } },
+          },
+        },
+      ]);
+
+      const io = memIo();
+      const started = Date.now();
+      const code = await main(
+        ["node", "mcp2cli", "fixture", "slow_tool", "--ms", "2000", "--timeout", "100"],
+        ctx,
+        io,
+      );
+      const elapsed = Date.now() - started;
+      expect(code).not.toBe(0);
+      expect(elapsed).toBeLessThan(1500);
+    },
+    120_000,
+  );
+
+  it(
+    "rejects --timeout 0 and --timeout abc with code 2",
+    async () => {
+      const { ctx } = makeCtx({ MCP2CLI_DAEMON: "off" });
+      seedRegistry(ctx);
+      for (const bad of ["0", "abc"]) {
+        const io = memIo();
+        expect(
+          await main(
+            ["node", "mcp2cli", "fixture", "scripted", "--timeout", bad],
+            ctx,
+            io,
+          ),
+        ).toBe(2);
+      }
+    },
+    120_000,
+  );
+});
+
+describe("resources/prompts --help", () => {
+  it(
+    "resources --help exits 0 without contacting the server",
+    async () => {
+      const { ctx } = makeCtx({ MCP2CLI_DAEMON: "off" });
+      seedRegistry(ctx);
+      saveSchemaCache(ctx, "fixture", []);
+      const io = memIo();
+      expect(
+        await main(["node", "mcp2cli", "fixture", "resources", "--help"], ctx, io),
+      ).toBe(0);
+      expect(io.outText()).toContain("resources");
+    },
+    60_000,
+  );
+
+  it(
+    "prompts --help exits 0 without contacting the server",
+    async () => {
+      const { ctx } = makeCtx({ MCP2CLI_DAEMON: "off" });
+      seedRegistry(ctx);
+      saveSchemaCache(ctx, "fixture", []);
+      const io = memIo();
+      expect(
+        await main(["node", "mcp2cli", "fixture", "prompts", "--help"], ctx, io),
+      ).toBe(0);
+      expect(io.outText()).toContain("prompts");
+    },
+    60_000,
+  );
+});
