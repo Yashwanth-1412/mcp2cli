@@ -143,7 +143,7 @@ describe("root --help dynamic routing", () => {
     expect(await main(["node", "mcp2cli", "--help"], ctx, io)).toBe(0);
     expect(io.outText()).toContain("mcp2cli <server> <tool> [flags]");
     expect(io.outText()).toContain("mcp2cli <server> resources|prompts");
-    expect(io.outText()).toContain("interactive pickers");
+    expect(io.outText()).toMatch(/interactive\s+pickers/);
     expect(io.outText()).toContain("mcp2cli mute");
     expect(io.outText()).toContain("mcp2cli remove");
   });
