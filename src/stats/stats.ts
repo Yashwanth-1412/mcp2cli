@@ -26,6 +26,7 @@ export const STATS_EVENT_KEYS = [
   "requestBytes",
   "responseBytes",
   "truncated",
+  "backend",
   "error",
 ] as const;
 
@@ -45,6 +46,10 @@ export interface UsageBucket {
   truncated: number;
   /** Latest event timestamp (ISO 8601), or null when no events. */
   lastUsed: string | null;
+  /** Calls served by the persistent daemon (events lacking `backend` count here as neither). */
+  daemonCalls: number;
+  /** Calls served by one-shot direct spawn. */
+  directCalls: number;
 }
 
 export interface AggregatedStats {
@@ -65,6 +70,8 @@ interface Accumulator {
   totalResponseBytes: number;
   truncated: number;
   lastUsed: string | null;
+  daemonCalls: number;
+  directCalls: number;
 }
 
 /**
@@ -156,6 +163,8 @@ function accumulate(
       totalResponseBytes: 0,
       truncated: 0,
       lastUsed: null,
+      daemonCalls: 0,
+      directCalls: 0,
     };
     buckets.set(key, bucket);
   }
@@ -167,6 +176,8 @@ function accumulate(
   bucket.totalRequestBytes += event.requestBytes;
   bucket.totalResponseBytes += event.responseBytes;
   if (event.truncated) bucket.truncated += 1;
+  if (event.backend === "daemon") bucket.daemonCalls += 1;
+  else if (event.backend === "direct") bucket.directCalls += 1;
   if (!bucket.lastUsed || event.ts > bucket.lastUsed) bucket.lastUsed = event.ts;
 }
 
@@ -187,6 +198,8 @@ function finalize(buckets: Map<string, Accumulator>): Record<string, UsageBucket
       totalResponseBytes: bucket.totalResponseBytes,
       truncated: bucket.truncated,
       lastUsed: bucket.lastUsed,
+      daemonCalls: bucket.daemonCalls,
+      directCalls: bucket.directCalls,
     };
   }
   return out;
@@ -227,6 +240,13 @@ function assertEventShape(event: StatsEvent): void {
   if (!isNonNegativeNumber(event.responseBytes)) fail("responseBytes");
   if (typeof event.truncated !== "boolean") fail("truncated");
   if (event.error !== undefined && typeof event.error !== "string") fail("error");
+  if (
+    event.backend !== undefined &&
+    event.backend !== "daemon" &&
+    event.backend !== "direct"
+  ) {
+    fail("backend");
+  }
 }
 
 /** Parse one already-decoded JSON value into a StatsEvent, or null if invalid. */
@@ -246,6 +266,9 @@ function asStatsEvent(value: unknown): StatsEvent | null {
     truncated: record.truncated as boolean,
   };
   if (record.error !== undefined) event.error = record.error as string;
+  if (record.backend === "daemon" || record.backend === "direct") {
+    event.backend = record.backend;
+  }
 
   try {
     assertEventShape(event);

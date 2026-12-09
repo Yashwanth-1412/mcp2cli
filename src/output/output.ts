@@ -44,6 +44,16 @@ export function unwrapResult(result: CallResult): unknown {
     try {
       return JSON.parse(text) as unknown;
     } catch {
+      // evaluate_script-style results often wrap JSON in a fenced block;
+      // unwrap it so --fields/--head/jq work on the parsed value.
+      const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+      if (fenced) {
+        try {
+          return JSON.parse(fenced[1]!) as unknown;
+        } catch {
+          // Not actually JSON inside the fence; fall through to raw text.
+        }
+      }
       return text;
     }
   }
@@ -54,6 +64,85 @@ export function unwrapResult(result: CallResult): unknown {
 export function formatValue(value: unknown, opts: FormatOptions = {}): string {
   const json = JSON.stringify(value, null, opts.pretty ? 2 : undefined);
   return json === undefined ? "null" : json;
+}
+
+/** One parsed chrome-devtools `list_pages` entry. */
+export interface ParsedPage {
+  id: number;
+  title: string;
+  url: string;
+  selected: boolean;
+}
+
+/**
+ * Parse chrome-devtools `list_pages` text output:
+ * `2: Beta (https://example.com/beta) [selected]`
+ * Returns null when no line matches (caller keeps the raw string).
+ */
+export function parseListPages(text: string): ParsedPage[] | null {
+  const pages: ParsedPage[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*(\d+):\s*(.*?)\s*\(([^()]*)\)\s*(\[selected\])?\s*$/.exec(line);
+    if (!match) continue;
+    pages.push({
+      id: Number(match[1]),
+      title: match[2]!.trim(),
+      url: match[3]!,
+      selected: match[4] !== undefined,
+    });
+  }
+  return pages.length > 0 ? pages : null;
+}
+
+/** One parsed chrome-devtools `list_network_requests` entry (best effort). */
+export interface ParsedNetworkRequest {
+  reqid?: number;
+  method?: string;
+  url: string;
+  status?: number;
+}
+
+/**
+ * Best-effort parse of chrome-devtools network-request text lines.
+ * Recognizes per-line `reqid=`/leading ids, `[METHOD]` or bare methods,
+ * the first http(s) URL token, and `(200)`/`[200]`/trailing status codes.
+ * Header/footer lines are skipped; returns null when nothing parses.
+ */
+export function parseNetworkRequests(text: string): ParsedNetworkRequest[] | null {
+  const requests: ParsedNetworkRequest[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("##") || /^showing\b/i.test(line) || /^no requests/i.test(line)) {
+      continue;
+    }
+    const url = /(https?:\/\/[^\s"']+)/.exec(line)?.[1];
+    if (!url) continue;
+    const entry: ParsedNetworkRequest = { url };
+    const reqid = /reqid=(\d+)/i.exec(line)?.[1] ?? /^\s*(\d+)[\s:.-]/.exec(line)?.[1];
+    if (reqid !== undefined) entry.reqid = Number(reqid);
+    const method =
+      /\[(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\]/i.exec(line)?.[1] ??
+      /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.exec(line)?.[1];
+    if (method !== undefined) entry.method = method.toUpperCase();
+    const status =
+      /\((\d{3})\)/.exec(line)?.[1] ??
+      /\[(\d{3})\]/.exec(line)?.[1] ??
+      /\s(\d{3})\s*$/.exec(line)?.[1];
+    if (status !== undefined) entry.status = Number(status);
+    requests.push(entry);
+  }
+  return requests.length > 0 ? requests : null;
+}
+
+/**
+ * Apply the known-shape text parsers for a tool by name. Non-string values
+ * and unparseable text pass through unchanged (never throws).
+ */
+export function parseKnownTextResult(toolName: string, value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  if (toolName === "list_pages") return parseListPages(value) ?? value;
+  if (toolName === "list_network_requests") return parseNetworkRequests(value) ?? value;
+  return value;
 }
 
 function getPath(

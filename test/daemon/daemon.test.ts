@@ -80,9 +80,20 @@ describe("daemon protocol over a shared in-process daemon", () => {
 
   it("lists the fixture tools", async () => {
     const tools = await backend.listTools(fixtureServer());
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(10);
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["add_numbers", "big_list", "echo_text", "failing_tool", "set_priority", "slow_tool"].sort(),
+      [
+        "add_numbers",
+        "big_list",
+        "echo_text",
+        "failing_tool",
+        "list_pages",
+        "needs_page",
+        "plain_text",
+        "scripted",
+        "set_priority",
+        "slow_tool",
+      ].sort(),
     );
   }, TIMEOUT);
 
@@ -98,7 +109,7 @@ describe("daemon protocol over a shared in-process daemon", () => {
 
   it("reconnects when the server fingerprint changes", async () => {
     const tools = await backend.listTools(fixtureServer("fixture-v2"));
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(10);
     // Old client evicted, exactly one client for the new fingerprint.
     expect(handle.clientCount()).toBe(1);
   }, TIMEOUT);
@@ -133,7 +144,7 @@ describe("daemon shutdown", () => {
       autoStart: false,
       requestTimeoutMs: TIMEOUT,
     });
-    expect(await backend.listTools(fixtureServer())).toHaveLength(6);
+    expect(await backend.listTools(fixtureServer())).toHaveLength(10);
     await backend.closeDaemon();
     await handle.waitClosed();
     await expect(
@@ -157,7 +168,11 @@ describe("daemon idle TTL", () => {
       { id: "ping-1", token: handle.token, op: "ping" },
       5000,
     );
-    expect(pong).toMatchObject({ id: "ping-1", ok: true, result: "pong" });
+    expect(pong).toMatchObject({
+      id: "ping-1",
+      ok: true,
+      result: expect.objectContaining({ status: "pong", pid: expect.any(Number) }),
+    });
     // No further requests: the idle timer fires and the daemon closes.
     await handle.waitClosed();
     await expect(
@@ -245,7 +260,7 @@ describe("DaemonBackend fallback", () => {
       requestTimeoutMs: TIMEOUT,
     });
     const tools = await backend.listTools(fixtureServer());
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(10);
     const result = await backend.callTool(fixtureServer(), "echo_text", {
       text: "hi",
     });
@@ -264,7 +279,7 @@ describe("DaemonBackend fallback", () => {
       requestTimeoutMs: TIMEOUT,
     });
     const tools = await backend.listTools(fixtureServer());
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(10);
     await backend.dispose();
   }, TIMEOUT);
 });

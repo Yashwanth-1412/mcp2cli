@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { defaultFsContext } from "../core/paths.js";
 import type { FsContext } from "../core/types.js";
 import { getServer, loadRegistry } from "../registry/registry.js";
@@ -9,6 +10,8 @@ import {
   TOP_COMMANDS,
   runAdd,
   runAlias,
+  runDaemon,
+  runDefaults,
   runDoctor,
   runInit,
   runList,
@@ -78,8 +81,13 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .description("Scan Claude/Cursor/Codex/OpenCode configs and convert every MCP server found")
     .option("--yes", "Probe project-scope stdio servers without prompting")
     .option("--no-link-skills", "Do not link generated skills into harness skill dirs (~/.agents/skills etc)")
-    .action(async (options: { yes?: boolean; linkSkills?: boolean }) => {
-      programExitCode = await runInit(ctx, io, { yes: options.yes, linkSkills: options.linkSkills });
+    .option("--no-install-bin", "Do not install the ~/.local/bin/mcp2cli shim")
+    .action(async (options: { yes?: boolean; linkSkills?: boolean; installBin?: boolean }) => {
+      programExitCode = await runInit(ctx, io, {
+        yes: options.yes,
+        linkSkills: options.linkSkills,
+        installBin: options.installBin,
+      });
     });
 
   program
@@ -191,6 +199,8 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .option("--no-probe", "Save without verifying reachability")
     .option("--force", "Replace an existing entry with the same id")
     .option("--no-link-skills", "Do not link the generated skill into harness skill dirs (~/.agents/skills etc)")
+    .option("--daemon", "Force this server through the persistent daemon")
+    .option("--no-daemon", "Force this server through one-shot direct spawn")
     .action(
       async (
         name: string,
@@ -206,6 +216,7 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
           probe?: boolean;
           force?: boolean;
           linkSkills?: boolean;
+          daemon?: boolean;
         },
       ) => {
         programExitCode = await runAdd(ctx, io, name, {
@@ -220,9 +231,38 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
           ...(options.probe === false ? { noProbe: true } : {}),
           ...(options.force !== undefined ? { force: options.force } : {}),
           ...(options.linkSkills !== undefined ? { linkSkills: options.linkSkills } : {}),
+          ...(options.daemon !== undefined ? { daemon: options.daemon } : {}),
         });
       },
     );
+
+  program
+    .command("defaults")
+    .description("Show or set registry-level default tool arguments for a server (e.g. pageId=selected)")
+    .argument("<server>", "Server id")
+    .argument("[pairs...]", "key=value pairs to set")
+    .option("--unset <key>", "Remove one default")
+    .option("--clear", "Remove all defaults for this server")
+    .action(
+      async (
+        server: string,
+        pairs: string[],
+        options: { unset?: string; clear?: boolean },
+      ) => {
+        programExitCode = await runDefaults(ctx, io, server, pairs ?? [], {
+          unset: options.unset,
+          clear: options.clear,
+        });
+      },
+    );
+
+  program
+    .command("daemon")
+    .description("Inspect or control the persistent MCP daemon: status | stop | restart (default: status)")
+    .argument("[action]", "status | stop | restart")
+    .action(async (action?: string) => {
+      programExitCode = await runDaemon(ctx, io, action ?? "status");
+    });
 
   return program;
 }
@@ -336,9 +376,19 @@ function commanderErrorToExit(io: CliIo, error: unknown): number {
   return 1;
 }
 
-const invokedAsMain =
-  typeof process.argv[1] === "string" &&
-  import.meta.url === `file://${process.argv[1]}`;
+// Compare realpaths: when invoked through the npm bin symlink
+// (~/.local/share/mise/.../bin/mcp2cli -> .../dist/cli/main.js) or the
+// ~/.local/bin shim, argv[1] is the symlink path while import.meta.url is
+// the resolved target — a plain string compare silently never runs main.
+const invokedAsMain = ((): boolean => {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry === "") return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+})();
 
 if (invokedAsMain) {
   main()

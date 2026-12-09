@@ -116,6 +116,8 @@ describe("aggregate", () => {
       totalResponseBytes: 1600,
       truncated: 1,
       lastUsed: "2026-01-03T00:00:00.000Z",
+      daemonCalls: 0,
+      directCalls: 0,
     });
     expect(stats.servers.slack?.calls).toBe(1);
     expect(stats.servers.slack?.errorRate).toBe(1);

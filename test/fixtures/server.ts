@@ -95,6 +95,50 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "plain_text",
+    description: "Return plain (non-JSON) text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string", description: "Text to return verbatim." },
+      },
+      required: ["message"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_pages",
+    description: "List fixture pages (page 2 is selected).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "needs_page",
+    description: "Echo the pageId argument.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "integer", description: "Page ID." },
+      },
+      required: ["pageId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scripted",
+    description: "Return fenced JSON like an evaluate_script result.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function sleep(ms: number): Promise<void> {
@@ -222,6 +266,38 @@ export function createFixtureServer(): Server {
         const items = Array.from({ length: count }, (_, i) => ({ i }));
         return {
           content: [{ type: "text", text: JSON.stringify(items) }],
+        };
+      }
+      case "plain_text": {
+        const text = args["message"] as string;
+        return {
+          content: [{ type: "text", text }],
+        };
+      }
+      case "list_pages": {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "1: Alpha (https://example.com/alpha)\n2: Beta (https://example.com/beta) [selected]\n3: Gamma (https://example.com/gamma)",
+            },
+          ],
+        };
+      }
+      case "needs_page": {
+        const pageId = args["pageId"] as number;
+        return {
+          content: [{ type: "text", text: JSON.stringify({ pageId }) }],
+        };
+      }
+      case "scripted": {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "```json\n{\"title\":\"Fixture\",\"items\":[1,2,3]}\n```",
+            },
+          ],
         };
       }
       default:

@@ -223,6 +223,11 @@ export class DaemonBackend implements ExecutionBackend {
     // The daemon is shared across backends; nothing per-instance to tear down.
   }
 
+  /** Ensure the daemon is running (spawn if needed). Used by `mcp2cli daemon restart`. */
+  async start(): Promise<void> {
+    await this.ensureDaemon();
+  }
+
   /**
    * Ask the daemon to shut down (sends the `shutdown` op). Used by tests and
    * explicit teardown; normal callers should leave the shared daemon running.
@@ -390,7 +395,15 @@ export class DaemonBackend implements ExecutionBackend {
         { id: `ping-${this.nextId++}`, token, op: "ping" },
         PING_TIMEOUT_MS,
       );
-      if (response.ok && response.result === "pong") return "pong";
+      if (
+        response.ok &&
+        (response.result === "pong" ||
+          (typeof response.result === "object" &&
+            response.result !== null &&
+            (response.result as { status?: unknown }).status === "pong"))
+      ) {
+        return "pong";
+      }
       return "rejected";
     } catch {
       return "unreachable";

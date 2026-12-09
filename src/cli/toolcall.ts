@@ -1,6 +1,6 @@
 import { statsPath } from "../core/paths.js";
 import type { ExecutionBackend, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
-import { createBackend } from "./backend.js";
+import { backendKind, createBackend } from "./backend.js";
 import type { FsContext } from "../core/types.js";
 import { expandedResolvedServer } from "../registry/resolve.js";
 import {
@@ -8,16 +8,23 @@ import {
   applyHead,
   formatValue,
   truncateBytes,
+  parseKnownTextResult,
   unwrapResult,
 } from "../output/output.js";
-import { validateArgs } from "../schema/schema.js";
+import { coerceFlagValue, compileToolParams, validateArgs } from "../schema/schema.js";
 import { loadSchemaCache, saveSchemaCache, schemaHash } from "../schema/cache.js";
 import type { SchemaCacheEntry } from "../schema/cache.js";
-import { appendEvent } from "../stats/stats.js";
+import { appendEvent, readEvents } from "../stats/stats.js";
 import { expandStringMap, lookupFromRecord } from "./envexpand.js";
 import { CliError, err, out, readStdinText, stdoutIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
-import { parseToolArgs, serverHelpText, toolHelpText } from "./toolargs.js";
+import {
+  parseToolArgs,
+  serverHelpText,
+  shouldDeferSelected,
+  toolHelpText,
+  type ToolOutputOptions,
+} from "./toolargs.js";
 
 /**
  * Dynamic `<server> <tool>` execution: cache lookup (probe when missing),
@@ -58,7 +65,7 @@ export async function ensureSchemaCache(
 ): Promise<SchemaCacheEntry> {
   const cached = loadSchemaCache(ctx, server.id);
   if (cached) return cached;
-  const backend = createBackend(ctx);
+  const backend = createBackend(ctx, server);
   try {
     const tools = await backend.listTools(expandedResolvedServer(ctx, server));
     return saveSchemaCache(ctx, server.id, tools);
@@ -162,7 +169,8 @@ async function runResources(
   second: string | undefined,
   rest: string[],
 ): Promise<number> {
-  const backend = createBackend(ctx);
+  const backend = createBackend(ctx, server);
+  const kind = backendKind(ctx, server);
   const expanded = expandedResolvedServer(ctx, server);
   try {
     if (second === undefined) {
@@ -182,6 +190,7 @@ async function runResources(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "resources/list",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: Buffer.byteLength(text, "utf8"),
@@ -193,6 +202,7 @@ async function runResources(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "resources/list",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: 0,
@@ -220,6 +230,7 @@ async function runResources(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "resources/templates",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: Buffer.byteLength(text, "utf8"),
@@ -231,6 +242,7 @@ async function runResources(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "resources/templates",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: 0,
@@ -259,6 +271,7 @@ async function runResources(
       await recordCall(ctx, {
         serverId: server.id,
         tool: "resources/read",
+          backend: kind,
         durationMs: Date.now() - startedAt,
         requestBytes,
         responseBytes: Buffer.byteLength(text, "utf8"),
@@ -270,6 +283,7 @@ async function runResources(
       await recordCall(ctx, {
         serverId: server.id,
         tool: "resources/read",
+          backend: kind,
         durationMs: Date.now() - startedAt,
         requestBytes,
         responseBytes: 0,
@@ -291,7 +305,8 @@ async function runPrompts(
   second: string | undefined,
   rest: string[],
 ): Promise<number> {
-  const backend = createBackend(ctx);
+  const backend = createBackend(ctx, server);
+  const kind = backendKind(ctx, server);
   const expanded = expandedResolvedServer(ctx, server);
   try {
     if (second === undefined) {
@@ -308,6 +323,7 @@ async function runPrompts(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "prompts/list",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: Buffer.byteLength(text, "utf8"),
@@ -319,6 +335,7 @@ async function runPrompts(
         await recordCall(ctx, {
           serverId: server.id,
           tool: "prompts/list",
+          backend: kind,
           durationMs: Date.now() - startedAt,
           requestBytes: 0,
           responseBytes: 0,
@@ -345,6 +362,7 @@ async function runPrompts(
       await recordCall(ctx, {
         serverId: server.id,
         tool: "prompts/get",
+          backend: kind,
         durationMs: Date.now() - startedAt,
         requestBytes,
         responseBytes: Buffer.byteLength(text, "utf8"),
@@ -356,6 +374,7 @@ async function runPrompts(
       await recordCall(ctx, {
         serverId: server.id,
         tool: "prompts/get",
+          backend: kind,
         durationMs: Date.now() - startedAt,
         requestBytes,
         responseBytes: 0,
@@ -409,6 +428,33 @@ export async function runToolCall(
   }
   const parsed = parseToolArgs(rawArgs, tool, { stdinText });
 
+  // Registry defaults fill unset params (explicit flags win). Raw string
+  // defaults are coerced like flags; the "selected" sentinel is deferred
+  // to live resolution below.
+  for (const param of compileToolParams(tool)) {
+    if (parsed.values[param.name] !== undefined) continue;
+    const rawDefault = server.defaults?.[param.name];
+    if (rawDefault === undefined) continue;
+    if (rawDefault === "selected" && shouldDeferSelected(param)) {
+      parsed.values[param.name] = "selected";
+      continue;
+    }
+    try {
+      parsed.values[param.name] = coerceFlagValue(param, rawDefault);
+    } catch (error) {
+      throw new CliError(
+        `invalid default for ${param.flag} (registry defaults for "${server.id}"): ${messageOf(error)}`,
+        2,
+      );
+    }
+  }
+
+  const backend = createBackend(ctx, server);
+  const kind = backendKind(ctx, server);
+  const expanded = expandedResolvedServer(ctx, server);
+
+  await resolveSelectedValues(backend, expanded, server, tool, parsed.values);
+
   const validation = validateArgs(tool, parsed.values);
   if (!validation.ok) {
     throw new CliError(
@@ -416,15 +462,13 @@ export async function runToolCall(
       2,
     );
   }
-
-  const backend = createBackend(ctx);
-  const expanded = expandedResolvedServer(ctx, server);
   const requestBytes = Buffer.byteLength(JSON.stringify(parsed.values), "utf8");
   const startedAt = Date.now();
   const finish = (responseBytes: number, truncated: boolean, ok: boolean, error?: string) =>
     recordCall(ctx, {
       serverId: server.id,
       tool: toolName,
+      backend: kind,
       durationMs: Date.now() - startedAt,
       requestBytes,
       responseBytes,
@@ -470,10 +514,31 @@ export async function runToolCall(
     await backend.dispose();
   }
 
-  const { text, truncated } = shapeResult(raw, parsed.output, io);
+  const { text, truncated } = shapeResult(raw, parsed.output, io, toolName);
   const responseBytes = Buffer.byteLength(text, "utf8");
   const ok = !raw.isError;
   await finish(responseBytes, truncated, ok, ok ? undefined : "tool returned isError");
+
+  // One-time hint: direct spawn reboots stateful servers per call (browser
+  // allow-prompts, lost console/network history). The daemon keeps the
+  // connection (and its history) alive across calls.
+  if (kind === "direct") {
+    try {
+      const events = await readEvents(statsPath(ctx));
+      const directCount = events.filter(
+        (e) => e.serverId === server.id && e.backend === "direct",
+      ).length;
+      if (directCount === 2) {
+        err(
+          io,
+          `tip: direct spawn for "${server.id}" loses stateful session history (console/network/page state); ` +
+            `leave MCP2CLI_DAEMON unset (auto daemon in built installs) or set MCP2CLI_DAEMON=1 to reuse a persistent daemon.`,
+        );
+      }
+    } catch {
+      // Stats are best-effort; never fail the call because of the tip.
+    }
+  }
 
   if (!ok) {
     io.stderr(`${text}\n`);
@@ -485,8 +550,9 @@ export async function runToolCall(
 
 function shapeResult(
   result: { content: unknown[]; structuredContent?: Record<string, unknown>; isError: boolean },
-  output: { pretty: boolean; raw: boolean; fields: string[]; head?: number; maxBytes?: number },
+  output: ToolOutputOptions,
   io: CliIo,
+  toolName: string,
 ): { text: string; truncated: boolean } {
   let value: unknown;
   if (output.raw) {
@@ -498,12 +564,33 @@ function shapeResult(
       isError: result.isError,
     };
   } else {
-    const unwrapped = unwrapResult(result);
-    const projected = applyFields(unwrapped, output.fields);
-    value = output.head !== undefined ? applyHead(projected, output.head) : projected;
+    let unwrapped = unwrapResult(result);
+    if (output.format === "json") {
+      unwrapped = parseKnownTextResult(toolName, unwrapped);
+    }
+    if (
+      typeof unwrapped === "string" &&
+      (output.fields.length > 0 || output.head !== undefined) &&
+      output.format !== "json" &&
+      !output.text
+    ) {
+      err(
+        io,
+        "mcp2cli: note: result is text; --fields/--head have no effect (try --format json to parse known shapes)",
+      );
+    }
+    if (typeof unwrapped === "string" && output.text) {
+      value = unwrapped;
+    } else {
+      const projected = applyFields(unwrapped, output.fields);
+      value = output.head !== undefined ? applyHead(projected, output.head) : projected;
+    }
   }
   const pretty = output.pretty || stdoutIsTTY(io);
-  let text = formatValue(value, { pretty });
+  let text =
+    typeof value === "string" && output.text && !output.raw
+      ? value
+      : formatValue(value, { pretty });
   let truncated = false;
   if (output.maxBytes !== undefined) {
     const cut = truncateBytes(text, output.maxBytes);
@@ -516,11 +603,71 @@ function shapeResult(
   return { text, truncated };
 }
 
+/**
+ * Resolve the "selected" sentinel (e.g. --page-id selected, or a registry
+ * default pageId=selected) by calling the server's list_pages tool and
+ * extracting the selected entry's id. Mutates `values` in place.
+ */
+async function resolveSelectedValues(
+  backend: ExecutionBackend,
+  expanded: ServerDef,
+  server: ServerDef,
+  tool: ToolDef,
+  values: Record<string, unknown>,
+): Promise<void> {
+  for (const param of compileToolParams(tool)) {
+    if (values[param.name] !== "selected" || !shouldDeferSelected(param)) continue;
+    let raw: Awaited<ReturnType<ExecutionBackend["callTool"]>>;
+    try {
+      raw = await backend.callTool(expanded, "list_pages", {});
+    } catch {
+      throw new CliError(
+        `cannot resolve "selected" for ${param.flag}: list_pages call failed for server "${server.id}"`,
+        2,
+      );
+    }
+    const id = extractSelectedPageId(unwrapResult(raw));
+    if (id === undefined) {
+      throw new CliError(
+        `cannot resolve "selected" for ${param.flag}: no [selected] page in list_pages output from "${server.id}"`,
+        2,
+      );
+    }
+    values[param.name] = id;
+  }
+}
+
+function extractSelectedPageId(value: unknown): number | string | undefined {
+  if (typeof value === "string") {
+    const match = /^\s*(\d+):.*\[selected\]/m.exec(value);
+    return match ? Number(match[1]) : undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (item && typeof item === "object") {
+        const record = item as Record<string, unknown>;
+        if (record.selected === true) {
+          const id = record.id ?? record.pageId;
+          if (typeof id === "number" || typeof id === "string") return id;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (value && typeof value === "object") {
+    for (const nested of Object.values(value as Record<string, unknown>)) {
+      const found = extractSelectedPageId(nested);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
 async function tryRefreshTools(
   ctx: FsContext,
   server: ServerDef,
 ): Promise<SchemaCacheEntry | undefined> {
-  const backend = createBackend(ctx);
+  const backend = createBackend(ctx, server);
   try {
     const tools = await backend.listTools(expandedResolvedServer(ctx, server));
     if (schemaHash(tools) === loadSchemaCache(ctx, server.id)?.schemaHash) {
@@ -545,6 +692,7 @@ async function recordCall(
     responseBytes: number;
     truncated: boolean;
     ok: boolean;
+    backend?: "daemon" | "direct";
     error?: string;
   },
 ): Promise<void> {
@@ -558,6 +706,7 @@ async function recordCall(
     responseBytes: partial.responseBytes,
     truncated: partial.truncated,
   };
+  if (partial.backend !== undefined) event.backend = partial.backend;
   if (partial.error !== undefined) event.error = partial.error;
   try {
     await appendEvent(statsPath(ctx), event);

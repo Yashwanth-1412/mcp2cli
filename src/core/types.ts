@@ -44,6 +44,8 @@ export interface DiscoveredServer {
   name: string;
   transport: Transport;
   enabled: boolean;
+  /** Per-server backend override (see ServerDef.daemon). */
+  daemon?: boolean;
   source: SourceRef;
   displaySummary: string;
 }
@@ -67,6 +69,18 @@ export interface ServerDef {
    * server even if OAuth is not enabled globally via the environment.
    */
   oauth?: boolean;
+  /**
+   * Per-server backend override: false forces one-shot direct spawn,
+   * true forces the persistent daemon. Undefined follows MCP2CLI_DAEMON
+   * (default auto: daemon when the built daemon entry is runnable,
+   * direct spawn otherwise — e.g. tsx source runs).
+   */
+  daemon?: boolean;
+  /**
+   * Registry-level default argument values (raw strings, coerced per
+   * tool parameter at call time). Managed via `mcp2cli defaults`.
+   */
+  defaults?: Record<string, string>;
 }
 
 /** One tool as advertised by an MCP server (`tools/list` entry). */
@@ -180,6 +194,8 @@ export interface StatsEvent {
   responseBytes: number;
   /** True when output shaping truncated the response. */
   truncated: boolean;
+  /** Backend that served the call (statistics/diagnostics only). */
+  backend?: "daemon" | "direct";
   error?: string;
 }
 

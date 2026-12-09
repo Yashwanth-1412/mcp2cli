@@ -1,7 +1,18 @@
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { promisify } from "node:util";
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { createBackend } from "./backend.js";
+import { backendKind, createBackend } from "./backend.js";
+import { DaemonBackend } from "../client/daemonBackend.js";
+import { daemonSocketPath, daemonTokenPath, sendDaemonRequest } from "../daemon/server.js";
+import {
+  commandBasename,
+  findDevToolsActivePort,
+  formatDuration,
+  parseProcessList,
+  probeTcpPort,
+} from "./diag.js";
 import { registryPath, skillsStoreDir, statsPath } from "../core/paths.js";
 import type { ExecutionBackend, FsContext, ToolDef, Transport } from "../core/types.js";
 import type { DiscoveredServer } from "../core/types.js";
@@ -59,6 +70,8 @@ export const TOP_COMMANDS = [
   "add",
   "login",
   "logout",
+  "defaults",
+  "daemon",
 ] as const;
 
 /** Warn when a registry id collides with a built-in command name. */
@@ -118,6 +131,8 @@ export interface InitOptions {
   yes?: boolean;
   /** Link generated skills into detected harness skill dirs. Default true. */
   linkSkills?: boolean;
+  /** Install ~/.local/bin/mcp2cli shim at the end of init. Default true. */
+  installBin?: boolean;
 }
 
 async function askYesNo(io: CliIo, question: string): Promise<boolean> {
@@ -195,32 +210,28 @@ export async function runInit(
     }
   }
 
-  const backend = createBackend(ctx);
   const probed: { server: DiscoveredServer; tools: Awaited<ReturnType<ExecutionBackend["listTools"]>> }[] = [];
   const failed: { server: DiscoveredServer; error: string }[] = [];
-  try {
-    for (const server of eligible) {
-      try {
-        const tools = await backend.listTools(
-          expandedResolvedServer(
-            ctx,
-            {
-              id: server.name,
-              name: server.name,
-              transport: server.transport,
-              enabled: server.enabled,
-              sourceRefs: [server.source],
-              fingerprint: "",
-            },
-          ),
-        );
-        probed.push({ server, tools });
-      } catch (error) {
-        failed.push({ server, error: shortError(error) });
-      }
+  for (const server of eligible) {
+    const backend = createBackend(ctx, server);
+    try {
+      const tools = await backend.listTools(
+        expandedResolvedServer(ctx, {
+          id: server.name,
+          name: server.name,
+          transport: server.transport,
+          enabled: server.enabled,
+          daemon: server.daemon,
+          sourceRefs: [server.source],
+          fingerprint: "",
+        }),
+      );
+      probed.push({ server, tools });
+    } catch (error) {
+      failed.push({ server, error: shortError(error) });
+    } finally {
+      await backend.dispose();
     }
-  } finally {
-    await backend.dispose();
   }
 
   const merged = mergeDiscovered(probed.map((entry) => entry.server));
@@ -280,6 +291,9 @@ export async function runInit(
     out(io, `  mcp2cli ${first.id} ${firstTool} --help`);
     out(io, `  Skills written to ${skillsStoreDir(ctx)}/${first.id}/ (+ agent copy at .agents/skills/${skillInstallName(first.id)}/)`);
   }
+  if (merged.length > 0 && opts.installBin !== false) {
+    installBinaryShim(ctx, io);
+  }
   return merged.length > 0 ? 0 : 1;
 }
 
@@ -302,6 +316,8 @@ export interface AddOptions {
   force?: boolean;
   /** Link the generated skill into detected harness skill dirs. Default true. */
   linkSkills?: boolean;
+  /** Per-server backend override: true force daemon, false force direct spawn. */
+  daemon?: boolean;
 }
 
 /**
@@ -538,6 +554,7 @@ export async function runAdd(
     sourceRefs: [{ harness: "manual", path: registryPath(ctx), key: name, scope: "global" }],
     fingerprint: fingerprint(transport),
     ...(oauth === true ? { oauth: true as const } : {}),
+    ...(opts.daemon !== undefined ? { daemon: opts.daemon } : {}),
   };
 
   // Conflict handling BEFORE any probe (probes spawn processes / hit network).
@@ -561,7 +578,7 @@ export async function runAdd(
   if (opts.noProbe) {
     tools = [];
   } else {
-    const backend = createBackend(ctx);
+    const backend = createBackend(ctx, def);
     try {
       tools = await backend.listTools(expandedResolvedServer(ctx, def));
     } catch (error) {
@@ -641,41 +658,41 @@ export async function runDoctor(
     err(io, warning);
   }
   const rows: string[][] = [];
-  const backend = createBackend(ctx);
-  try {
-    for (const server of servers) {
-      const cache = loadSchemaCache(ctx, server.id);
-      if (opts.offline) {
-        rows.push([
-          server.id,
-          cache ? "ok" : "missing-cache",
-          cache
-            ? `offline; ${cache.tools.length} cached tool(s)`
-            : "no schema cache; re-run online or use update",
-        ]);
-        continue;
-      }
-      let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
-      try {
-        live = await backend.listTools(expandedResolvedServer(ctx, server));
-      } catch (error) {
-        rows.push([server.id, "unreachable", shortError(error)]);
-        continue;
-      }
-      if (!cache) {
-        rows.push([server.id, "missing-cache", `${live.length} live tool(s); run update`]);
-        continue;
-      }
-      rows.push(
-        schemaHash(live) === cache.schemaHash
-          ? [server.id, "ok", `${live.length} tool(s), cache fresh`]
-          : [server.id, "stale", `live differs from cache; run "mcp2cli update ${server.id}"`],
-      );
+  for (const server of servers) {
+    const cache = loadSchemaCache(ctx, server.id);
+    const kind = backendKind(ctx, server);
+    if (opts.offline) {
+      rows.push([
+        server.id,
+        cache ? "ok" : "missing-cache",
+        kind,
+        cache
+          ? `offline; ${cache.tools.length} cached tool(s)`
+          : "no schema cache; re-run online or use update",
+      ]);
+      continue;
     }
-  } finally {
+    const backend = createBackend(ctx, server);
+    let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
+    try {
+      live = await backend.listTools(expandedResolvedServer(ctx, server));
+    } catch (error) {
+      rows.push([server.id, "unreachable", kind, shortError(error)]);
+      await backend.dispose();
+      continue;
+    }
     await backend.dispose();
+    if (!cache) {
+      rows.push([server.id, "missing-cache", kind, `${live.length} live tool(s); run update`]);
+      continue;
+    }
+    rows.push(
+      schemaHash(live) === cache.schemaHash
+        ? [server.id, "ok", kind, `${live.length} tool(s), cache fresh`]
+        : [server.id, "stale", kind, `live differs from cache; run "mcp2cli update ${server.id}"`],
+    );
   }
-  io.stdout(`${formatTable(["server", "status", "detail"], rows)}\n`);
+  io.stdout(`${formatTable(["server", "status", "backend", "detail"], rows)}\n`);
   for (const server of servers) {
     const linkedLabels = skillLinkStatus(ctx, server.id)
       .filter((state) => state.status === "linked")
@@ -687,6 +704,54 @@ export async function runDoctor(
         io,
         `skills ${server.id}: not linked into any harness skill dir — run "mcp2cli update ${server.id}"`,
       );
+    }
+  }
+  const daemon = await daemonPing(ctx);
+  if (daemon.running) {
+    out(
+      io,
+      `daemon: running pid=${daemon.pid} clients=${daemon.clients} idle_remaining=${formatDuration(daemon.idleRemainingMs)} socket=${daemon.socketPath}`,
+    );
+  } else {
+    out(io, `daemon: not running (socket ${daemon.socketPath})`);
+  }
+  for (const server of servers) {
+    const transportDesc =
+      server.transport.kind === "stdio"
+        ? `${server.transport.command} ${server.transport.args.join(" ")}`
+        : server.transport.url;
+    const haystack = `${server.id} ${transportDesc}`.toLowerCase();
+    if (/chrome|devtools|cdp|helium/.test(haystack)) {
+      const cdp = findDevToolsActivePort(ctx);
+      if (!cdp) {
+        err(
+          io,
+          `cdp ${server.id}: no DevToolsActivePort found under known browser profile dirs`,
+        );
+      } else {
+        const reachable = await probeTcpPort(cdp.port);
+        const line = `cdp ${server.id}: DevToolsActivePort port=${cdp.port} age=${formatDuration(cdp.ageMs)} reachable=${reachable ? "yes" : "no"} (${cdp.path})`;
+        if (reachable) out(io, line);
+        else err(io, line);
+      }
+    }
+    if (process.platform !== "win32" && server.transport.kind === "stdio") {
+      const needle = commandBasename(server.transport.command);
+      const generic = ["npx", "node", "uvx", "python", "python3", "bun", "deno", "npm"];
+      if (needle.length > 3 && !generic.includes(needle)) {
+        const needles = [needle];
+        if (/chrome|devtools|cdp|helium/.test(haystack) && !needles.includes("chrome-devtools-mcp")) {
+          needles.push("chrome-devtools-mcp");
+        }
+        const pids = await listMatchingPids(needles);
+        if (pids.length >= 2) {
+          err(
+            io,
+            `duplicate-client risk: ${pids.length} processes match ${needles.map((n) => `"${n}"`).join(" or ")} (pids ${pids.join(", ")}); ` +
+              `the harness MCP client and mcp2cli (daemon/direct) may hold separate connections to the same server`,
+          );
+        }
+      }
     }
   }
   return 0;
@@ -809,10 +874,9 @@ export async function runUpdate(
     out(io, 'No converted servers yet. Run "mcp2cli init" first.');
     return 0;
   }
-  const backend = createBackend(ctx);
   let failures = 0;
   let touched = false;
-  try {
+  {
     for (const server of targets) {
       // Resolve live values from the source config first; the resolved def
       // is what gets probed and (on success) persisted back — saveRegistry
@@ -825,14 +889,17 @@ export async function runUpdate(
         err(io, `${server.id}: unreachable — ${shortError(error)}`);
         continue;
       }
+      const backend = createBackend(ctx, resolved);
       let live: Awaited<ReturnType<ExecutionBackend["listTools"]>>;
       try {
         live = await backend.listTools(expandedResolvedServer(ctx, resolved));
       } catch (error) {
         failures += 1;
         err(io, `${server.id}: unreachable — ${shortError(error)}`);
+        await backend.dispose();
         continue;
       }
+      await backend.dispose();
       const previous = loadSchemaCache(ctx, server.id);
       if (previous && schemaHash(live) === previous.schemaHash) {
         out(io, `${server.id}: unchanged (${live.length} tool(s))`);
@@ -846,14 +913,286 @@ export async function runUpdate(
       upsertServer(registry, resolved);
       touched = true;
     }
-  } finally {
-    await backend.dispose();
   }
   if (touched) saveRegistry(ctx, registry);
   return failures === 0 ? 0 : 1;
 }
 
 // --- alias ------------------------------------------------------------------
+
+const SHIM_MARKER = "# mcp2cli managed shim";
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Install (or refresh) a `~/.local/bin/mcp2cli` shim exec-ing this binary,
+ * so `mcp2cli` is on PATH after a source checkout run. A foreign file at
+ * the destination is left untouched. Called at the end of `init`.
+ */
+function installBinaryShim(ctx: FsContext, io: CliIo): void {
+  const destDir = join(ctx.home, ".local", "bin");
+  const dest = join(destDir, "mcp2cli");
+  try {
+    if (existsSync(dest)) {
+      let head = "";
+      try {
+        head = readFileSync(dest, "utf8").slice(0, 200);
+      } catch {
+        head = "";
+      }
+      if (!head.includes(SHIM_MARKER)) {
+        out(
+          io,
+          `Note: ${dest} already exists and is not managed by mcp2cli; leaving it alone (try "npm i -g ." to install mcp2cli on PATH).`,
+        );
+        return;
+      }
+    }
+    const target = resolveBinary();
+    if (!target.includes("/") && !target.includes("\\")) {
+      out(
+        io,
+        `Note: could not locate the mcp2cli binary path to shim; install with "npm i -g ." instead.`,
+      );
+      return;
+    }
+    mkdirSync(destDir, { recursive: true });
+    writeFileSync(
+      dest,
+      `#!/bin/sh\n${SHIM_MARKER} — regenerated by "mcp2cli init"\nexec node ${shellQuote(target)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    try {
+      chmodSync(dest, 0o755);
+    } catch {
+      // Best effort; writeFileSync mode usually suffices on POSIX.
+    }
+    const inPath = (ctx.env.PATH ?? "").split(delimiter).includes(destDir);
+    if (inPath) {
+      out(io, `Installed mcp2cli shim at ${dest}`);
+    } else {
+      out(
+        io,
+        `Installed mcp2cli shim at ${dest} (note: ${destDir} is not in PATH — add it, or run "npm i -g .")`,
+      );
+    }
+  } catch (error) {
+    err(io, `Could not install mcp2cli shim at ${dest}: ${shortError(error)}`);
+  }
+}
+
+interface DaemonStatusInfo {
+  running: boolean;
+  pid: number;
+  socketPath: string;
+  idleTtlMs: number;
+  idleRemainingMs: number | null;
+  clients: number;
+  servers: string[];
+  staleSocket: boolean;
+}
+
+async function daemonPing(ctx: FsContext): Promise<DaemonStatusInfo> {
+  const socketPath = daemonSocketPath(ctx);
+  let token = "";
+  try {
+    token = readFileSync(daemonTokenPath(ctx), "utf8").trim();
+  } catch {
+    token = "";
+  }
+  if (token) {
+    try {
+      const res = await sendDaemonRequest(
+        socketPath,
+        { id: "status", token, op: "ping" },
+        2000,
+      );
+      if (res.ok) {
+        const record =
+          typeof res.result === "object" && res.result !== null
+            ? (res.result as Record<string, unknown>)
+            : {};
+        const servers = Array.isArray(record.servers)
+          ? record.servers.filter((s): s is string => typeof s === "string")
+          : [];
+        return {
+          running: true,
+          pid: typeof record.pid === "number" ? record.pid : -1,
+          socketPath,
+          idleTtlMs: typeof record.idleTtlMs === "number" ? record.idleTtlMs : 0,
+          idleRemainingMs:
+            typeof record.idleRemainingMs === "number" ? record.idleRemainingMs : null,
+          clients: typeof record.clients === "number" ? record.clients : servers.length,
+          servers,
+          staleSocket: false,
+        };
+      }
+    } catch {
+      // Fall through to not-running below.
+    }
+  }
+  return {
+    running: false,
+    pid: -1,
+    socketPath,
+    idleTtlMs: 0,
+    idleRemainingMs: null,
+    clients: 0,
+    servers: [],
+    staleSocket: existsSync(socketPath),
+  };
+}
+
+async function listMatchingPids(needles: string[]): Promise<number[]> {
+  try {
+    const { stdout } = await promisify(execFile)("ps", ["-axo", "pid=,command="], {
+      timeout: 3000,
+    });
+    const pids = new Set<number>();
+    for (const needle of needles) {
+      for (const pid of parseProcessList(stdout, needle)) pids.add(pid);
+    }
+    return [...pids];
+  } catch {
+    return [];
+  }
+}
+
+/** `mcp2cli daemon status|stop|restart` — control-plane for the shared daemon. */
+export async function runDaemon(
+  ctx: FsContext,
+  io: CliIo,
+  action: string = "status",
+): Promise<number> {
+  if (action === "status") {
+    const status = await daemonPing(ctx);
+    if (!status.running) {
+      out(io, `daemon: not running (socket ${status.socketPath})`);
+      return 0;
+    }
+    out(io, `daemon: running pid=${status.pid}`);
+    out(io, `  socket: ${status.socketPath}`);
+    out(
+      io,
+      `  idle ttl: ${formatDuration(status.idleTtlMs)} (remaining ${formatDuration(status.idleRemainingMs)})`,
+    );
+    out(
+      io,
+      `  clients: ${status.clients}${status.servers.length > 0 ? ` [${status.servers.join(", ")}]` : ""}`,
+    );
+    return 0;
+  }
+  if (action === "stop") {
+    const status = await daemonPing(ctx);
+    if (!status.running) {
+      out(io, "daemon: not running");
+      return 0;
+    }
+    await new DaemonBackend({ ctx }).closeDaemon();
+    out(io, "daemon: stopped");
+    return 0;
+  }
+  if (action === "restart") {
+    const status = await daemonPing(ctx);
+    if (status.running) {
+      await new DaemonBackend({ ctx }).closeDaemon();
+    }
+    const backend = new DaemonBackend({ ctx, fallbackToDirectSpawn: false });
+    await backend.start();
+    const after = await daemonPing(ctx);
+    out(
+      io,
+      after.running
+        ? `daemon: restarted (pid ${after.pid})`
+        : "daemon: start requested but not answering yet",
+    );
+    return after.running ? 0 : 1;
+  }
+  throw new CliError(
+    `unknown daemon action ${JSON.stringify(action)}: expected status|stop|restart`,
+    2,
+  );
+}
+
+export interface DefaultsOptions {
+  unset?: string;
+  clear?: boolean;
+}
+
+/** `mcp2cli defaults <server> [key=value ...]` — registry-level arg defaults. */
+export async function runDefaults(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+  pairs: string[] = [],
+  opts: DefaultsOptions = {},
+): Promise<number> {
+  const registry = loadRegistry(ctx);
+  const server = getServer(registry, serverId);
+  if (!server) {
+    throw new CliError(
+      `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+      1,
+    );
+  }
+  if (opts.clear) {
+    server.defaults = undefined;
+    saveRegistry(ctx, registry);
+    out(io, `Cleared defaults for "${serverId}".`);
+    return 0;
+  }
+  if (opts.unset !== undefined && opts.unset !== "") {
+    const had = server.defaults?.[opts.unset] !== undefined;
+    if (server.defaults) delete server.defaults[opts.unset];
+    if (server.defaults && Object.keys(server.defaults).length === 0) {
+      server.defaults = undefined;
+    }
+    saveRegistry(ctx, registry);
+    out(
+      io,
+      had
+        ? `Removed default "${opts.unset}" for "${serverId}".`
+        : `No default "${opts.unset}" set for "${serverId}".`,
+    );
+    return 0;
+  }
+  if (pairs.length > 0) {
+    const defaults: Record<string, string> = { ...(server.defaults ?? {}) };
+    for (const pair of pairs) {
+      const eq = pair.indexOf("=");
+      if (eq <= 0) {
+        throw new CliError(
+          `invalid default ${JSON.stringify(pair)}: expected key=value`,
+          2,
+        );
+      }
+      defaults[pair.slice(0, eq)] = pair.slice(eq + 1);
+    }
+    server.defaults = defaults;
+    saveRegistry(ctx, registry);
+    out(io, `Defaults for "${serverId}":`);
+    for (const key of Object.keys(defaults).sort()) {
+      out(io, `  ${key}=${defaults[key]}`);
+    }
+    return 0;
+  }
+  const defaults = server.defaults ?? {};
+  const keys = Object.keys(defaults).sort();
+  if (keys.length === 0) {
+    out(
+      io,
+      `No defaults set for "${serverId}". Set one with: mcp2cli defaults ${serverId} pageId=selected`,
+    );
+  } else {
+    out(io, `Defaults for "${serverId}":`);
+    for (const key of keys) {
+      out(io, `  ${key}=${defaults[key]}`);
+    }
+  }
+  return 0;
+}
 
 function resolveBinary(): string {
   const invoked = process.argv[1];

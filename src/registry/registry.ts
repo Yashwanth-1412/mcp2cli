@@ -263,6 +263,19 @@ function normalizeServer(value: unknown): ServerDef | undefined {
         ? value.fingerprint
         : fingerprint(transport),
     ...(value.oauth === true ? { oauth: true as const } : {}),
+    ...(typeof value.daemon === "boolean" ? { daemon: value.daemon } : {}),
+    ...(isRecord(value.defaults)
+      ? {
+          defaults: Object.fromEntries(
+            Object.entries(value.defaults)
+              .filter(
+                ([, v]) =>
+                  typeof v === "string" || typeof v === "number" || typeof v === "boolean",
+              )
+              .map(([k, v]) => [k, String(v)]),
+          ) as Record<string, string>,
+        }
+      : {}),
   };
 }
 

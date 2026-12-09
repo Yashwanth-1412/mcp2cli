@@ -98,12 +98,23 @@ afterAll(async () => {
 });
 
 describe("fixture MCP server", () => {
-  it("lists 6 tools with a $defs Priority enum on set_priority", async () => {
+  it("lists 10 tools with a $defs Priority enum on set_priority", async () => {
     const result = await sendRequest("tools/list", {});
-    expect(result.tools).toHaveLength(6);
+    expect(result.tools).toHaveLength(10);
     const names = result.tools.map((t: { name: string }) => t.name).sort();
     expect(names).toEqual(
-      ["add_numbers", "big_list", "echo_text", "failing_tool", "set_priority", "slow_tool"].sort(),
+      [
+        "add_numbers",
+        "big_list",
+        "echo_text",
+        "failing_tool",
+        "list_pages",
+        "needs_page",
+        "plain_text",
+        "scripted",
+        "set_priority",
+        "slow_tool",
+      ].sort(),
     );
 
     const setPriority = result.tools.find((t: { name: string }) => t.name === "set_priority");

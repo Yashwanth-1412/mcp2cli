@@ -121,11 +121,13 @@ Claude Code        Cursor             Codex              OpenCode
 
 | Command | What it does |
 | --- | --- |
-| `mcp2cli init [--yes] [--no-link-skills]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. Generated skills are automatically linked into detected harness skill dirs (`~/.agents/skills`, plus OpenCode/Claude/Cursor/Codex when present) so agents discover them with no extra setup. `--yes` accepts defaults for non-interactive use; `--no-link-skills` skips auto-linking. |
+| `mcp2cli init [--yes] [--no-link-skills] [--no-install-bin]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. Generated skills are automatically linked into detected harness skill dirs (`~/.agents/skills`, plus OpenCode/Claude/Cursor/Codex when present) so agents discover them with no extra setup, and a `~/.local/bin/mcp2cli` shim is installed. `--yes` accepts defaults for non-interactive use; `--no-link-skills`/`--no-install-bin` skip those steps. |
 | `mcp2cli scan` | List MCP servers found in existing harness configs. Read-only; secrets redacted. |
-| `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth]) [--cwd <dir>] [--no-probe] [--force] [--no-link-skills]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does (including auto-linking). `--oauth` opts a remote server into Bearer-token login. |
+| `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth\|--daemon\|--no-daemon]) [--cwd <dir>] [--no-probe] [--force] [--no-link-skills]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does (including auto-linking). `--oauth` opts a remote server into Bearer-token login; `--daemon`/`--no-daemon` pin the per-server backend. |
 | `mcp2cli list` | List converted servers and their tools. |
-| `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift. `--offline` uses the cache without probing servers. |
+| `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift, plus backend mode, daemon status, skill links, CDP reachability and duplicate-client risks. `--offline` uses the cache without probing servers. |
+| `mcp2cli defaults <server> [key=value …] [--unset <key>\|--clear]` | Show or set registry-level default tool arguments for a server (for example `pageId=selected` for browser servers). |
+| `mcp2cli daemon status\|stop\|restart` | Inspect or control the persistent MCP daemon (pid, socket, idle TTL remaining, connected servers). TTL is configurable via `MCP2CLI_DAEMON_TTL_MS`. |
 | `mcp2cli stats [--server ID] [--json] [--reset]` | Show local usage statistics. `--json` emits the aggregate; `--reset` deletes the log. |
 | `mcp2cli remove <server>` | Remove a converted server: registry entry, cached schema and generated skill. Harness configs are not touched. |
 | `mcp2cli update [server] [--no-link-skills]` | Re-probe a server (or all servers), refresh the cached schema and regenerate its skill if the tools changed; also repairs skill links. |
@@ -156,7 +158,7 @@ possible without hand-escaping JSON.
 
 ### Output options
 
-Results are compact JSON on stdout by default. Tool errors (`isError`) exit
+Results are compact JSON on stdout by default. String results print verbatim with `--text`; `--format json` parses known text shapes (`list_pages`, network requests) and fenced JSON so `--fields`/`--head` apply. Stdio servers auto-use the persistent daemon in built installs (`MCP2CLI_DAEMON=off` opts out globally; `--daemon`/`--no-daemon` pin it per server). Tool errors (`isError`) exit
 non-zero so pipelines fail fast; diagnostics go to stderr so stdout stays
 parseable.
 

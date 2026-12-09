@@ -264,6 +264,8 @@ class DaemonImpl {
     | undefined;
   private readonly requestTimeoutMs: number;
   private readonly idleTtlMs: number;
+  private readonly startedAt = Date.now();
+  private idleDeadline = 0;
   private idleTimer: NodeJS.Timeout | undefined;
   private closed = false;
   private closeResolve!: () => void;
@@ -368,6 +370,7 @@ class DaemonImpl {
   private resetIdle(): void {
     if (this.closed || this.idleTtlMs <= 0) return;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleDeadline = Date.now() + this.idleTtlMs;
     this.idleTimer = setTimeout(() => {
       void this.close();
     }, this.idleTtlMs);
@@ -451,7 +454,16 @@ class DaemonImpl {
   private async dispatch(req: DaemonRequest): Promise<unknown> {
     switch (req.op) {
       case "ping":
-        return "pong";
+        return {
+          status: "pong",
+          pid: process.pid,
+          startedAt: new Date(this.startedAt).toISOString(),
+          idleTtlMs: this.idleTtlMs,
+          idleRemainingMs:
+            this.idleDeadline > 0 ? Math.max(0, this.idleDeadline - Date.now()) : null,
+          clients: this.clients.size,
+          servers: [...this.clients.values()].map((entry) => entry.serverId),
+        };
       case "shutdown":
         return "shutdown";
       case "listTools": {
@@ -959,7 +971,14 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
       { id: "probe", token: oldToken, op: "ping" },
       PROBE_TIMEOUT_MS,
     )
-      .then((res) => res.ok === true && res.result === "pong")
+      .then(
+        (res) =>
+          res.ok === true &&
+          (res.result === "pong" ||
+            (typeof res.result === "object" &&
+              res.result !== null &&
+              (res.result as { status?: unknown }).status === "pong")),
+      )
       .catch(() => false);
     if (alive) {
       throw new Error(`mcp2cli: daemon already running (socket ${socketPath})`);
@@ -998,7 +1017,12 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
  */
 export async function runDaemonMain(): Promise<void> {
   const ctx = defaultFsContext();
-  const handle = await startDaemon({ ctx, auth: createOAuthHeaderResolver(ctx) });
+  const ttlRaw = Number.parseInt(process.env.MCP2CLI_DAEMON_TTL_MS ?? "", 10);
+  const handle = await startDaemon({
+    ctx,
+    auth: createOAuthHeaderResolver(ctx),
+    ...(Number.isFinite(ttlRaw) && ttlRaw > 0 ? { idleTtlMs: ttlRaw } : {}),
+  });
   await handle.waitClosed();
 }
 

@@ -102,7 +102,7 @@ export function renderSkill(
 
   const references = new Map<string, string>();
   for (const tool of sortedTools) {
-    references.set(referenceNames.get(tool.name)!, renderReference(tool));
+    references.set(referenceNames.get(tool.name)!, renderReference(tool, binary, serverId));
   }
 
   const index = renderIndex({
@@ -182,15 +182,62 @@ function renderIndex(input: {
     lines.push("- Mutating tools: prefer precise single calls over bulk loops or retries.");
   }
 
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  const recipes: string[] = [];
+  if (byName.has("list_pages")) {
+    recipes.push(
+      `${binary} ${serverId} list_pages --format json | jq -r '.[] | select(.selected) | .id'`,
+    );
+    if (byName.has("select_page")) {
+      recipes.push(`${binary} ${serverId} select_page --page-id selected`);
+    }
+    recipes.push(`${binary} ${serverId} defaults ${serverId} pageId=selected`);
+  }
+  if (byName.has("list_network_requests")) {
+    recipes.push(
+      `${binary} ${serverId} list_network_requests --page-id selected --format json | jq '.[] | {method, url, status}'`,
+    );
+  }
+  if (byName.has("evaluate_script")) {
+    recipes.push(`${binary} ${serverId} evaluate_script --format json --fields <field>`);
+  }
+  const snapshotTool = tools.find((tool) => /snapshot/.test(tool.name));
+  if (snapshotTool) {
+    recipes.push(
+      `${binary} ${serverId} ${snapshotTool.name} --text | grep -oE '\\[uid=[^]]+\\]' | head`,
+    );
+  }
+  const withOutput = tools.find(
+    (tool) => collectOutputFields(tool.outputSchema).length > 0,
+  );
+  if (withOutput) {
+    const field = collectOutputFields(withOutput.outputSchema)[0]!.name;
+    recipes.push(`${binary} ${serverId} ${withOutput.name} ... | jq '.${field}'`);
+  }
+  if (recipes.length === 0) {
+    recipes.push(`${binary} ${serverId} <tool> ... | jq '.'`);
+    recipes.push(`${binary} ${serverId} <tool> --req-json '{...}' | head -c 2000`);
+  }
+  lines.push("", "## Piping results", "", "```sh", ...recipes, "```", "");
+  if (byName.has("list_pages")) {
+    lines.push(
+      "Python pattern (parse JSON; never scrape text lines):",
+      "",
+      "```python",
+      "import json, subprocess",
+      `pages = json.loads(subprocess.run(["${binary}", "${serverId}", "list_pages", "--format", "json"], capture_output=True, text=True, check=True).stdout)`,
+      'page_id = next(p["id"] for p in pages if p["selected"])',
+      "```",
+      "",
+    );
+  }
+  if (byName.has("evaluate_script")) {
+    lines.push(
+      "`evaluate_script` results are auto-parsed under `--format json` (fenced JSON is unwrapped), so `--fields` works on the parsed value.",
+      "",
+    );
+  }
   lines.push(
-    "",
-    "## Piping results",
-    "",
-    "```sh",
-    `${binary} ${serverId} <tool> --<param> <value> | jq '.'`,
-    `${binary} ${serverId} <tool> --req-json '{...}' | jq -r '.items[].id'`,
-    "```",
-    "",
     "Adjust the `jq` path to the tool's output shape; each reference lists the",
     "top-level fields when the server advertises an output schema.",
     "",
@@ -214,7 +261,7 @@ function renderIndex(input: {
   return ensureTrailingNewline(lines.join("\n"));
 }
 
-function renderReference(tool: ToolDef): string {
+function renderReference(tool: ToolDef, binary: string, serverId: string): string {
   const lines: string[] = [`# ${inlineText(tool.name)}`, ""];
 
   const description = sanitizeDescription(tool.description);
@@ -241,7 +288,15 @@ function renderReference(tool: ToolDef): string {
       );
     }
   }
-  lines.push("");
+  lines.push(
+    "",
+    "## Example",
+    "",
+    "```sh",
+    exampleCommand(binary, serverId, tool, params),
+    "```",
+    "",
+  );
 
   const outputFields = collectOutputFields(tool.outputSchema);
   if (outputFields.length > 0) {
@@ -254,6 +309,42 @@ function renderReference(tool: ToolDef): string {
   }
 
   return ensureTrailingNewline(lines.join("\n"));
+}
+
+function dummyForParamRow(param: ParamRow): string {
+  if (param.enumChoices !== "-") {
+    const first = param.enumChoices.split(",")[0]!.trim();
+    if (first && first !== "…") return first;
+  }
+  if (param.defaultValue !== "-") return param.defaultValue;
+  const n = param.name.toLowerCase();
+  const t = param.type.toLowerCase();
+  if (t === "boolean") return "true";
+  if (t === "integer" || t === "number") return "1";
+  if (t.includes("array")) return "example";
+  if (t === "object" || t === "any" || t.includes("union")) return `'{"key":"value"}'`;
+  if (/url|uri/.test(n)) return "https://example.com";
+  if (/path|file|dir/.test(n)) return "/tmp/example";
+  if (/_id$|^id$/.test(n)) return "1";
+  return "example";
+}
+
+function exampleCommand(
+  binary: string,
+  serverId: string,
+  tool: ToolDef,
+  params: ParamRow[],
+): string {
+  const flag = (name: string): string =>
+    `--${name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/_/g, "-").toLowerCase()}`;
+  const parts = params
+    .slice(0, 3)
+    .map((p) =>
+      p.type.toLowerCase() === "boolean"
+        ? flag(p.name)
+        : `${flag(p.name)} ${dummyForParamRow(p)}`,
+    );
+  return `${binary} ${serverId} ${tool.name}${parts.length > 0 ? ` ${parts.join(" ")}` : ""}`;
 }
 
 function collectParams(inputSchema: Record<string, unknown> | undefined): ParamRow[] {

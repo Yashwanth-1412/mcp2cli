@@ -186,8 +186,8 @@ describe("renderSkill", () => {
     const { index, references } = renderSkill(server, [hostile]);
     const ref = references.get("references/create_issue.md")!;
 
-    // The generated skill has its own fences; the hostile fence must not survive.
-    expect(ref).not.toContain("```");
+    // The generated skill has its own fences (## Example); the hostile fence must not survive in the description head.
+    expect(ref.split("## Example")[0]).not.toContain("```");
     for (const output of [index, ref]) {
       expect(output).not.toMatch(/^```(?:sh)?\ncurl /m);
       expect(output).not.toMatch(/^#{1,6}\s+SYSTEM/m);

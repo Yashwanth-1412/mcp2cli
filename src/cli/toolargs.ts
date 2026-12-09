@@ -35,6 +35,10 @@ export interface ToolOutputOptions {
   fields: string[];
   head?: number;
   maxBytes?: number;
+  /** Print string results verbatim instead of JSON-quoted. */
+  text: boolean;
+  /** json: apply known text-shape parsers + fenced-JSON parsing. text: verbatim strings. */
+  format?: "json" | "text";
 }
 
 export interface ParsedToolArgs {
@@ -50,7 +54,7 @@ export interface ParseToolArgsOptions {
 }
 
 /** Output option names (their `--` flags) available on every tool call. */
-export const OUTPUT_OPTION_NAMES = ["pretty", "raw", "fields", "head", "max-bytes"] as const;
+export const OUTPUT_OPTION_NAMES = ["pretty", "raw", "fields", "head", "max-bytes", "text", "format"] as const;
 
 export type OutputOptionName = (typeof OUTPUT_OPTION_NAMES)[number];
 
@@ -64,6 +68,32 @@ export function paramFlagSpellings(param: ParamDef): string[] {
   const verbatim = `--${param.name}`;
   if (verbatim !== param.flag) spellings.push(verbatim);
   return spellings;
+}
+
+/**
+ * The literal value "selected" for a page-ish / non-string param is a
+ * sentinel deferred past coercion: the caller resolves it via the
+ * server's `list_pages` tool before validation (see toolcall.ts).
+ */
+export function shouldDeferSelected(param: ParamDef): boolean {
+  return param.type === "integer" || param.type === "number" || /page/i.test(param.name);
+}
+
+/** Concrete dummy value for help examples (never a live secret). */
+export function dummyValue(param: ParamDef): string {
+  if (param.type === "enum" && param.choices && param.choices.length > 0) {
+    return JSON.stringify(param.choices[0]);
+  }
+  if (param.default !== undefined) return JSON.stringify(param.default);
+  const n = param.name.toLowerCase();
+  if (param.type === "boolean") return "true";
+  if (param.type === "integer" || param.type === "number") return "1";
+  if (param.type === "array") return "example";
+  if (param.type === "object" || param.type === "json") return `'{"key":"value"}'`;
+  if (/url|uri/.test(n)) return "https://example.com";
+  if (/path|file|dir/.test(n)) return "/tmp/example";
+  if (/_id$|^id$/.test(n)) return "1";
+  return "example";
 }
 
 /** `--no-…` spellings for a boolean param. */
@@ -133,7 +163,7 @@ export function parseToolArgs(
     (OUTPUT_OPTION_NAMES as readonly string[]).includes(name.slice(2)) &&
     !shadowed.has(name.slice(2) as OutputOptionName);
 
-  const output: ToolOutputOptions = { pretty: false, raw: false, fields: [] };
+  const output: ToolOutputOptions = { pretty: false, raw: false, fields: [], text: false };
   const scalarRaw = new Map<string, string>();
   const arrayRaw = new Map<string, string[]>();
   let reqJsonText: string | undefined;
@@ -232,7 +262,8 @@ export function parseToolArgs(
       const opt = name.slice(2) as OutputOptionName;
       switch (opt) {
         case "pretty":
-        case "raw": {
+        case "raw":
+        case "text": {
           if (inlineValue !== undefined) {
             throw new CliError(`flag ${name}: does not take a value`);
           }
@@ -254,6 +285,17 @@ export function parseToolArgs(
           const parsed = parseWholeNumber(value, name);
           if (opt === "head") output.head = parsed;
           else output.maxBytes = parsed;
+          i = next;
+          break;
+        }
+        case "format": {
+          const { value, next } = takeValue(name, inlineValue, i);
+          if (value !== "json" && value !== "text") {
+            throw new CliError(
+              `flag ${name}: expected "json" or "text", got ${JSON.stringify(value)}`,
+            );
+          }
+          output.format = value;
           i = next;
           break;
         }
@@ -329,6 +371,10 @@ export function parseToolArgs(
   const byName = new Map(params.map((param) => [param.name, param]));
   for (const [name, raw] of scalarRaw) {
     const param = byName.get(name)!;
+    if (raw === "selected" && shouldDeferSelected(param)) {
+      values[name] = "selected";
+      continue;
+    }
     try {
       values[name] = coerceFlagValue(param, raw);
     } catch (error) {
@@ -391,6 +437,8 @@ export function toolHelpText(
       if (param.description) lines.push(`      ${param.description}`);
       if (param.type === "array") lines.push("      (repeatable)");
       if (param.type === "boolean") lines.push(`      (also: --no-${toKebabCase(param.name)})`);
+      const aliases = paramFlagSpellings(param).slice(1);
+      if (aliases.length > 0) lines.push(`      (also: ${aliases.join(", ")})`);
     }
   }
   lines.push(
@@ -402,6 +450,8 @@ export function toolHelpText(
     "",
     "Output options:",
     "  --pretty              Pretty-print JSON output.",
+    "  --text                Print string results verbatim (no JSON quoting).",
+    "  --format json|text    json: parse known text shapes (list_pages/network) and fenced JSON so --fields works; text: verbatim strings.",
     "  --raw                 Print the full CallToolResult envelope.",
     "  --fields a,b.c        Project output down to dotted field paths.",
     "  --head N              Keep the first N array elements.",
@@ -415,7 +465,10 @@ export function toolHelpText(
     "Examples:",
     `  mcp2cli ${serverId} ${tool.name} --help`,
     params.length > 0
-      ? `  mcp2cli ${serverId} ${tool.name} ${params[0]!.flag} <value>`
+      ? `  mcp2cli ${serverId} ${tool.name} ${params
+          .slice(0, 3)
+          .map((p) => (p.type === "boolean" ? p.flag : `${p.flag} ${dummyValue(p)}`))
+          .join(" ")}`
       : `  mcp2cli ${serverId} ${tool.name}`,
   );
   return `${lines.join("\n")}\n`;
