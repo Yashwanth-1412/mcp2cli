@@ -17,6 +17,7 @@
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createOAuthHeaderResolver } from "../auth/oauth.js";
 import { cacheDir } from "../core/paths.js";
 import type {
   CallResult,
@@ -46,6 +47,13 @@ const PING_TIMEOUT_MS = 2000;
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Default timeout: `MCP2CLI_TIMEOUT_MS` when positive, else 30s. */
+function defaultRequestTimeoutMs(overrideMs?: number): number {
+  if (typeof overrideMs === "number") return overrideMs;
+  const raw = Number.parseInt(process.env.MCP2CLI_TIMEOUT_MS ?? "", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_REQUEST_TIMEOUT_MS;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -122,7 +130,7 @@ export class DaemonBackend implements ExecutionBackend {
     this.tokenPath = opts.tokenPath ?? daemonTokenPath(opts.ctx);
     this.tokenOverride = opts.token;
     this.daemonEntry = opts.daemonEntry ?? defaultDaemonEntry();
-    this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.requestTimeoutMs = defaultRequestTimeoutMs(opts.requestTimeoutMs);
     this.spawnTimeoutMs = opts.spawnTimeoutMs ?? DEFAULT_SPAWN_TIMEOUT_MS;
     this.autoStart = opts.autoStart ?? true;
     this.fallbackToDirectSpawn = opts.fallbackToDirectSpawn ?? false;
@@ -243,7 +251,7 @@ export class DaemonBackend implements ExecutionBackend {
     try {
       response = await sendDaemonRequest(
         this.socketPath,
-        { id: `shutdown-${this.nextId++}`, token, op: "shutdown" },
+        { id: `shutdown-${this.nextId++}`, token, op: "shutdown", timeoutMs: this.requestTimeoutMs },
         this.requestTimeoutMs,
       );
     } catch (err) {
@@ -258,6 +266,7 @@ export class DaemonBackend implements ExecutionBackend {
     if (!this.directBackend) {
       this.directBackend = new DirectSpawnBackend({
         timeoutMs: this.requestTimeoutMs,
+        auth: createOAuthHeaderResolver(this.ctx),
       });
     }
     return this.directBackend;
@@ -329,6 +338,7 @@ export class DaemonBackend implements ExecutionBackend {
           op,
           server,
           ...extra,
+          timeoutMs: this.requestTimeoutMs,
         },
         this.requestTimeoutMs,
       );
@@ -392,7 +402,7 @@ export class DaemonBackend implements ExecutionBackend {
     try {
       const response = await sendDaemonRequest(
         this.socketPath,
-        { id: `ping-${this.nextId++}`, token, op: "ping" },
+        { id: `ping-${this.nextId++}`, token, op: "ping", timeoutMs: this.requestTimeoutMs },
         PING_TIMEOUT_MS,
       );
       if (

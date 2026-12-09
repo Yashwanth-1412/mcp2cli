@@ -21,7 +21,7 @@
  * process (`node dist/daemon/server.js`).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, realpathSync } from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -80,6 +80,8 @@ export interface DaemonRequest {
   name?: string;
   /** Prompt arguments for `getPrompt`. */
   promptArgs?: Record<string, unknown>;
+  /** Per-request timeout in ms, overriding the daemon default for this call. */
+  timeoutMs?: number;
 }
 
 /** One newline-delimited JSON response from the daemon. */
@@ -207,6 +209,69 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Rolling stderr capture for stdio transports. `createTransport` switches
+ * stdio stderr from "ignore" to "pipe" and appends every chunk here, keeping
+ * only the last 4096 chars per transport. `connectFresh` attaches the tail
+ * to connect errors so a crashing server's diagnostics are not lost. Keyed
+ * by transport object so entries vanish with the transport itself.
+ */
+const STDERR_TAIL_CHARS = 4096;
+const STDERR_TAIL_REPORT_CHARS = 2048;
+const stderrTails = new WeakMap<object, string>();
+
+function appendStderrTail(transport: object, chunk: string): void {
+  const prev = stderrTails.get(transport) ?? "";
+  const next = prev + chunk;
+  stderrTails.set(
+    transport,
+    next.length > STDERR_TAIL_CHARS
+      ? next.slice(next.length - STDERR_TAIL_CHARS)
+      : next,
+  );
+}
+
+function stderrTailOf(transport: object): string {
+  return (stderrTails.get(transport) ?? "").trim();
+}
+
+/**
+ * Decide whether an operation failure should evict the cached client.
+ * JSON-RPC application errors (McpError codes: -32600..-32603 for invalid
+ * request / method-not-found / invalid-params, -32000..-32099 server errors)
+ * mean the server is alive but rejected this call — keep the session.
+ * Transport-level failures (no numeric code, aborted, timeouts, socket/spawn
+ * errors) mean the connection is suspect — drop it so the next request
+ * reconnects (self-healing).
+ */
+function shouldDropClient(err: unknown): boolean {
+  if (err !== null && typeof err === "object") {
+    // A numeric code means the server answered with a structured JSON-RPC
+    // error (McpError: -32768..-32000 incl. -32600..-32603) — the session is
+    // alive, keep it. (String codes like "ECONNREFUSED" skip this branch and
+    // are handled by the message check below.)
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "number" && Number.isInteger(code)) return false;
+    if ((err as { name?: unknown }).name === "AbortError") return true;
+  }
+  if (
+    /connection|transport|closed|aborted|timed out|timeout|ECONN|socket|spawn|ENOENT/i.test(
+      messageOf(err),
+    )
+  ) {
+    return true;
+  }
+  // No code and no transport signature: assume the connection is suspect so
+  // the next request reconnects (self-healing).
+  return true;
+}
+
+/** Parse `MCP2CLI_TIMEOUT_MS` when positive, else `undefined`. */
+function timeoutFromEnv(): number | undefined {
+  const raw = Number.parseInt(process.env.MCP2CLI_TIMEOUT_MS ?? "", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+}
+
 /** Length-checked comparison to avoid throwing on mismatched sizes. */
 function tokensEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a, "utf8");
@@ -264,6 +329,8 @@ class DaemonImpl {
     | undefined;
   private readonly requestTimeoutMs: number;
   private readonly idleTtlMs: number;
+  private readonly lockPath: string | undefined;
+  private readonly lockValue: string | undefined;
   private readonly startedAt = Date.now();
   private idleDeadline = 0;
   private idleTimer: NodeJS.Timeout | undefined;
@@ -285,6 +352,8 @@ class DaemonImpl {
       clientName: string;
       clientVersion: string;
       auth?: (server: ServerDef) => Promise<Record<string, string>>;
+      lockPath?: string;
+      lockValue?: string;
     },
   ) {
     this.authResolver = opts.auth;
@@ -292,6 +361,8 @@ class DaemonImpl {
     this.requestTimeoutMs = opts.requestTimeoutMs;
     this.clientName = opts.clientName;
     this.clientVersion = opts.clientVersion;
+    this.lockPath = opts.lockPath;
+    this.lockValue = opts.lockValue;
     this.closedPromise = new Promise<void>((resolve) => {
       this.closeResolve = resolve;
     });
@@ -374,6 +445,18 @@ class DaemonImpl {
       }
     } catch {
       // Token file unreadable/missing: nothing safe to clean up.
+    }
+    // Release the start lock, but only if we still hold it — a replacement
+    // daemon's lock must never be removed by a dying predecessor.
+    try {
+      if (this.lockPath !== undefined && this.lockValue !== undefined) {
+        const current = await fs.readFile(this.lockPath, "utf8").catch(() => null);
+        if (current === this.lockValue) {
+          await fs.rm(this.lockPath, { force: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // Lock release is best effort.
     }
     this.closeResolve();
   }
@@ -479,36 +562,36 @@ class DaemonImpl {
         return "shutdown";
       case "listTools": {
         if (!req.server) throw new Error("mcp2cli: daemon: listTools requires server");
-        return this.listTools(req.server);
+        return this.listTools(req.server, req.timeoutMs);
       }
       case "callTool": {
         if (!req.server) throw new Error("mcp2cli: daemon: callTool requires server");
         if (!req.tool) throw new Error("mcp2cli: daemon: callTool requires tool");
-        return this.callTool(req.server, req.tool, req.args ?? {});
+        return this.callTool(req.server, req.tool, req.args ?? {}, req.timeoutMs);
       }
       case "listResources": {
         if (!req.server) throw new Error("mcp2cli: daemon: listResources requires server");
-        return this.listResources(req.server);
+        return this.listResources(req.server, req.timeoutMs);
       }
       case "listResourceTemplates": {
         if (!req.server) {
           throw new Error("mcp2cli: daemon: listResourceTemplates requires server");
         }
-        return this.listResourceTemplates(req.server);
+        return this.listResourceTemplates(req.server, req.timeoutMs);
       }
       case "readResource": {
         if (!req.server) throw new Error("mcp2cli: daemon: readResource requires server");
         if (!req.uri) throw new Error("mcp2cli: daemon: readResource requires uri");
-        return this.readResource(req.server, req.uri);
+        return this.readResource(req.server, req.uri, req.timeoutMs);
       }
       case "listPrompts": {
         if (!req.server) throw new Error("mcp2cli: daemon: listPrompts requires server");
-        return this.listPrompts(req.server);
+        return this.listPrompts(req.server, req.timeoutMs);
       }
       case "getPrompt": {
         if (!req.server) throw new Error("mcp2cli: daemon: getPrompt requires server");
         if (!req.name) throw new Error("mcp2cli: daemon: getPrompt requires name");
-        return this.getPrompt(req.server, req.name, req.promptArgs);
+        return this.getPrompt(req.server, req.name, req.promptArgs, req.timeoutMs);
       }
       default:
         throw new Error(`mcp2cli: daemon: unknown op: ${String(req.op)}`);
@@ -588,16 +671,24 @@ class DaemonImpl {
     );
     const { signal, cancel } = abortAfter(this.requestTimeoutMs);
     try {
+      const transport = this.createTransport(server);
       try {
-        await client.connect(this.createTransport(server), {
+        await client.connect(transport, {
           signal,
           timeout: this.requestTimeoutMs,
         });
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("mcp2cli: ")) throw err;
-        // Never include env values — only the SDK error message.
+        // Never include env values — only the SDK error message, plus the
+        // tail of the server's stderr (e.g. a crash traceback) when present.
+        // Success paths never print stderr anywhere.
+        const tail = stderrTailOf(transport);
+        const suffix =
+          tail.length > 0
+            ? `\n--- server stderr (tail) ---\n${tail.slice(-STDERR_TAIL_REPORT_CHARS)}`
+            : "";
         throw new Error(
-          `mcp2cli: server "${server.id}": connect failed: ${messageOf(err)}`,
+          `mcp2cli: server "${server.id}": connect failed: ${messageOf(err)}${suffix}`,
         );
       }
       return { client, serverId: server.id };
@@ -672,13 +763,26 @@ class DaemonImpl {
     if (transport.kind === "stdio") {
       // Spawn the command as-is; never use a shell. Cross-platform process
       // semantics are delegated to the SDK (cross-spawn, `shell: false`).
-      return new StdioClientTransport({
+      // stderr is piped (never printed) and captured in a rolling per-
+      // transport tail so connect failures can report server diagnostics.
+      const stdioTransport = new StdioClientTransport({
         command: transport.command,
         args: transport.args,
         env: mergedEnv(transport.env),
         cwd: transport.cwd,
-        stderr: "ignore",
+        stderr: "pipe",
       });
+      stderrTails.set(stdioTransport, "");
+      const errStream = stdioTransport.stderr;
+      if (errStream) {
+        errStream.on("data", (chunk: Buffer | string) => {
+          appendStderrTail(
+            stdioTransport,
+            typeof chunk === "string" ? chunk : chunk.toString("utf8"),
+          );
+        });
+      }
+      return stdioTransport;
     }
     if (transport.kind === "http") {
       let url: URL;
@@ -698,9 +802,21 @@ class DaemonImpl {
     );
   }
 
-  private async listTools(server: ServerDef): Promise<ToolDef[]> {
+  /**
+   * Per-request timeout for SDK operations: an explicit positive `timeoutMs`
+   * on the request overrides the daemon default. Connects always use the
+   * default (session setup is not per-request work).
+   */
+  private effectiveTimeout(timeoutMs?: number): number {
+    return typeof timeoutMs === "number" && timeoutMs > 0
+      ? timeoutMs
+      : this.requestTimeoutMs;
+  }
+
+  private async listTools(server: ServerDef, timeoutMs?: number): Promise<ToolDef[]> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       const tools: ToolDef[] = [];
       let cursor: string | undefined;
@@ -709,10 +825,10 @@ class DaemonImpl {
         try {
           page = await client.listTools(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.requestTimeoutMs,
+            timeout: ms,
           });
         } catch (err) {
-          await this.dropClient(server);
+          if (shouldDropClient(err)) await this.dropClient(server);
           throw new Error(
             `mcp2cli: server "${server.id}": listTools failed: ${messageOf(err)}`,
           );
@@ -738,19 +854,21 @@ class DaemonImpl {
     server: ServerDef,
     toolName: string,
     args: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<CallResult> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       let raw: Awaited<ReturnType<Client["callTool"]>>;
       try {
         raw = await client.callTool(
           { name: toolName, arguments: args },
           undefined,
-          { signal, timeout: this.requestTimeoutMs },
+          { signal, timeout: ms },
         );
       } catch (err) {
-        await this.dropClient(server);
+        if (shouldDropClient(err)) await this.dropClient(server);
         throw new Error(
           `mcp2cli: server "${server.id}": callTool "${toolName}" failed: ${messageOf(err)}`,
         );
@@ -769,9 +887,10 @@ class DaemonImpl {
     }
   }
 
-  private async listResources(server: ServerDef): Promise<ResourceDef[]> {
+  private async listResources(server: ServerDef, timeoutMs?: number): Promise<ResourceDef[]> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       const resources: ResourceDef[] = [];
       let cursor: string | undefined;
@@ -780,10 +899,10 @@ class DaemonImpl {
         try {
           page = await client.listResources(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.requestTimeoutMs,
+            timeout: ms,
           });
         } catch (err) {
-          await this.dropClient(server);
+          if (shouldDropClient(err)) await this.dropClient(server);
           throw new Error(
             `mcp2cli: server "${server.id}": listResources failed: ${messageOf(err)}`,
           );
@@ -806,9 +925,10 @@ class DaemonImpl {
     }
   }
 
-  private async listResourceTemplates(server: ServerDef): Promise<ResourceTemplateDef[]> {
+  private async listResourceTemplates(server: ServerDef, timeoutMs?: number): Promise<ResourceTemplateDef[]> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       const templates: ResourceTemplateDef[] = [];
       let cursor: string | undefined;
@@ -817,10 +937,10 @@ class DaemonImpl {
         try {
           page = await client.listResourceTemplates(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.requestTimeoutMs,
+            timeout: ms,
           });
         } catch (err) {
-          await this.dropClient(server);
+          if (shouldDropClient(err)) await this.dropClient(server);
           throw new Error(
             `mcp2cli: server "${server.id}": listResourceTemplates failed: ${messageOf(err)}`,
           );
@@ -843,18 +963,19 @@ class DaemonImpl {
     }
   }
 
-  private async readResource(server: ServerDef, uri: string): Promise<ReadResourceResult> {
+  private async readResource(server: ServerDef, uri: string, timeoutMs?: number): Promise<ReadResourceResult> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       let raw: Awaited<ReturnType<Client["readResource"]>>;
       try {
         raw = await client.readResource({ uri }, {
           signal,
-          timeout: this.requestTimeoutMs,
+          timeout: ms,
         });
       } catch (err) {
-        await this.dropClient(server);
+        if (shouldDropClient(err)) await this.dropClient(server);
         throw new Error(
           `mcp2cli: server "${server.id}": readResource "${uri}" failed: ${messageOf(err)}`,
         );
@@ -865,9 +986,10 @@ class DaemonImpl {
     }
   }
 
-  private async listPrompts(server: ServerDef): Promise<PromptDef[]> {
+  private async listPrompts(server: ServerDef, timeoutMs?: number): Promise<PromptDef[]> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       const prompts: PromptDef[] = [];
       let cursor: string | undefined;
@@ -876,10 +998,10 @@ class DaemonImpl {
         try {
           page = await client.listPrompts(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.requestTimeoutMs,
+            timeout: ms,
           });
         } catch (err) {
-          await this.dropClient(server);
+          if (shouldDropClient(err)) await this.dropClient(server);
           throw new Error(
             `mcp2cli: server "${server.id}": listPrompts failed: ${messageOf(err)}`,
           );
@@ -911,18 +1033,20 @@ class DaemonImpl {
     server: ServerDef,
     name: string,
     args?: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<GetPromptResult> {
     const client = await this.getClient(server);
-    const { signal, cancel } = abortAfter(this.requestTimeoutMs);
+    const ms = this.effectiveTimeout(timeoutMs);
+    const { signal, cancel } = abortAfter(ms);
     try {
       let raw: Awaited<ReturnType<Client["getPrompt"]>>;
       try {
         raw = await client.getPrompt({ name, arguments: toStringArgs(args) }, {
           signal,
-          timeout: this.requestTimeoutMs,
+          timeout: ms,
         });
       } catch (err) {
-        await this.dropClient(server);
+        if (shouldDropClient(err)) await this.dropClient(server);
         throw new Error(
           `mcp2cli: server "${server.id}": getPrompt "${name}" failed: ${messageOf(err)}`,
         );
@@ -956,10 +1080,16 @@ function toStringArgs(
 }
 
 /**
- * Start the daemon: write a fresh token, refuse if a live daemon already
- * answers on the socket, and listen for requests. Returns a handle whose
- * `close()` tears everything down (also triggered by idle TTL, SIGTERM /
- * SIGINT, or the `shutdown` op).
+ * Start the daemon: refuse if a live daemon already answers on the socket,
+ * and listen for requests. Returns a handle whose `close()` tears everything
+ * down (also triggered by idle TTL, SIGTERM / SIGINT, or the `shutdown` op).
+ *
+ * Concurrency: a `daemon.lock` file (sibling of the token file) serializes
+ * parallel starters. The token is generated up front so the lock value
+ * already binds pid+token; the winner listens FIRST and only then publishes
+ * the token file — a parallel loser can therefore neither clobber nor
+ * delete the winner's token. On listen failure only our own lock is
+ * released; the token file is never touched.
  */
 export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandle> {
   const ctx = opts.ctx;
@@ -977,33 +1107,23 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
     .readFile(tokenPath, "utf8")
     .then((text) => text.trim(), () => null);
   if (oldToken) {
-    const alive = await sendDaemonRequest(
-      socketPath,
-      { id: "probe", token: oldToken, op: "ping" },
-      PROBE_TIMEOUT_MS,
-    )
-      .then(
-        (res) =>
-          res.ok === true &&
-          (res.result === "pong" ||
-            (typeof res.result === "object" &&
-              res.result !== null &&
-              (res.result as { status?: unknown }).status === "pong")),
-      )
-      .catch(() => false);
+    const alive = await probeDaemon(socketPath, oldToken);
     if (alive) {
       throw new Error(`mcp2cli: daemon already running (socket ${socketPath})`);
     }
   }
-  if (ctx.platform !== "win32") {
-    // Stale socket from a dead daemon: unlink so we can bind.
-    await fs.rm(socketPath, { force: true }).catch(() => {});
-  }
 
   const token = randomBytes(32).toString("hex");
-  await fs.writeFile(tokenPath, token + "\n", { mode: 0o600 });
-  // Enforce owner-only even when the file already existed.
-  await fs.chmod(tokenPath, 0o600).catch(() => {});
+  const lockPath = daemonLockPath(tokenPath);
+  const lockValue = `${process.pid}:${token}`;
+  await acquireStartLock(lockPath, lockValue, socketPath);
+
+  if (ctx.platform !== "win32") {
+    // Stale socket from a dead daemon: unlink so we can bind. Runs AFTER
+    // lock acquisition so a parallel starter cannot remove our socket while
+    // we are the rightful holder.
+    await fs.rm(socketPath, { force: true }).catch(() => {});
+  }
 
   const daemon = new DaemonImpl(socketPath, tokenPath, token, ctx.platform, {
     idleTtlMs,
@@ -1011,14 +1131,167 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
     clientName,
     clientVersion,
     auth: opts.auth,
+    lockPath,
+    lockValue,
   });
   try {
     await daemon.listen();
   } catch (err) {
-    await fs.rm(tokenPath, { force: true }).catch(() => {});
+    // Release only our own lock; NEVER touch the token file here — it may
+    // already belong to the winning daemon.
+    await releaseStartLock(lockPath, lockValue);
     throw err;
   }
+  // A rival that stole our lock between acquire and listen owns the startup
+  // now — stand down rather than serving as a second daemon.
+  const holder = await fs.readFile(lockPath, "utf8").catch(() => null);
+  if (holder !== lockValue) {
+    await daemon.close();
+    throw new Error(`mcp2cli: daemon already running (socket ${socketPath})`);
+  }
+
+  await fs.writeFile(tokenPath, token + "\n", { mode: 0o600 });
+  // Enforce owner-only even when the file already existed.
+  await fs.chmod(tokenPath, 0o600).catch(() => {});
   return daemon.handle();
+}
+
+/** Lock file guarding daemon startup (sibling of the token file). */
+function daemonLockPath(tokenPath: string): string {
+  return path.join(path.dirname(tokenPath), "daemon.lock");
+}
+
+/** A lock younger than this may belong to a winner that is still binding. */
+const LOCK_FRESH_MS = 5000;
+/** Grace wait between liveness re-probes of a fresh-looking lock holder. */
+const LOCK_GRACE_WAIT_MS = 250;
+/** How long to keep re-probing a fresh lock before declaring it stale. */
+const LOCK_GRACE_TOTAL_MS = 2000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function alreadyRunning(socketPath: string): Error {
+  return new Error(`mcp2cli: daemon already running (socket ${socketPath})`);
+}
+
+/** Ping the daemon at `socketPath` with `token`; true when it answers pong. */
+async function probeDaemon(socketPath: string, token: string): Promise<boolean> {
+  return sendDaemonRequest(
+    socketPath,
+    { id: "probe", token, op: "ping" },
+    PROBE_TIMEOUT_MS,
+  )
+    .then(
+      (res) =>
+        res.ok === true &&
+        (res.result === "pong" ||
+          (typeof res.result === "object" &&
+            res.result !== null &&
+            (res.result as { status?: unknown }).status === "pong")),
+    )
+    .catch(() => false);
+}
+
+/** Extract the token half of a `pid:token` lock value (after first colon). */
+function lockTokenOf(lockValue: string): string | null {
+  const idx = lockValue.indexOf(":");
+  if (idx < 0) return null;
+  const token = lockValue.slice(idx + 1).trim();
+  return token.length > 0 ? token : null;
+}
+
+/** Remove the lock only when it still holds our value. */
+async function releaseStartLock(lockPath: string, lockValue: string): Promise<void> {
+  try {
+    const current = await fs.readFile(lockPath, "utf8").catch(() => null);
+    if (current === lockValue) {
+      await fs.rm(lockPath, { force: true }).catch(() => {});
+    }
+  } catch {
+    // Lock release is best effort.
+  }
+}
+
+/**
+ * Claim the startup lock. First try is atomic (`wx`); on EEXIST the existing
+ * holder's token is pinged — alive means another daemon owns the startup and
+ * we refuse. A dead holder's lock is removed and acquisition retried once,
+ * except a fresh-looking lock is re-probed over a grace period first so we
+ * never steal the lock from a winner that is still binding its socket.
+ */
+async function acquireStartLock(
+  lockPath: string,
+  lockValue: string,
+  socketPath: string,
+): Promise<void> {
+  try {
+    await fs.writeFile(lockPath, lockValue, { flag: "wx", mode: 0o600 });
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+  }
+  const holder = await fs.readFile(lockPath, "utf8").catch(() => null);
+  if (holder === null) {
+    // Vanished under us: retry once.
+    try {
+      await fs.writeFile(lockPath, lockValue, { flag: "wx", mode: 0o600 });
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        throw alreadyRunning(socketPath);
+      }
+      throw err;
+    }
+  }
+  const holderToken = lockTokenOf(holder);
+  if (holderToken !== null && (await probeDaemon(socketPath, holderToken))) {
+    throw alreadyRunning(socketPath);
+  }
+  if (holderToken === null) {
+    // Unparseable lock content: someone holds the lock; refuse to steal it.
+    throw alreadyRunning(socketPath);
+  }
+  // Dead holder — but a fresh lock may belong to a winner still binding:
+  // re-probe over a grace period before declaring it stale.
+  let fresh = false;
+  try {
+    const stat = await fs.stat(lockPath);
+    fresh = Date.now() - stat.mtimeMs < LOCK_FRESH_MS;
+  } catch {
+    fresh = false;
+  }
+  if (fresh) {
+    const deadline = Date.now() + LOCK_GRACE_TOTAL_MS;
+    let current: string | null = holder;
+    while (Date.now() < deadline) {
+      await sleep(LOCK_GRACE_WAIT_MS);
+      current = await fs.readFile(lockPath, "utf8").catch(() => null);
+      if (current === null) break; // Released under us: claim below.
+      if (current !== holder) {
+        // A new holder claimed it: probe the new holder.
+        const nextToken = lockTokenOf(current);
+        if (nextToken !== null && (await probeDaemon(socketPath, nextToken))) {
+          throw alreadyRunning(socketPath);
+        }
+        break;
+      }
+      const retryToken = lockTokenOf(current);
+      if (retryToken !== null && (await probeDaemon(socketPath, retryToken))) {
+        throw alreadyRunning(socketPath);
+      }
+    }
+  }
+  await fs.rm(lockPath, { force: true }).catch(() => {});
+  try {
+    await fs.writeFile(lockPath, lockValue, { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw alreadyRunning(socketPath);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1029,17 +1302,25 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
 export async function runDaemonMain(): Promise<void> {
   const ctx = defaultFsContext();
   const ttlRaw = Number.parseInt(process.env.MCP2CLI_DAEMON_TTL_MS ?? "", 10);
+  const timeoutMs = timeoutFromEnv();
   const handle = await startDaemon({
     ctx,
     auth: createOAuthHeaderResolver(ctx),
     ...(Number.isFinite(ttlRaw) && ttlRaw > 0 ? { idleTtlMs: ttlRaw } : {}),
+    ...(timeoutMs !== undefined ? { requestTimeoutMs: timeoutMs } : {}),
   });
   await handle.waitClosed();
 }
 
-const invokedAsMain =
-  typeof process.argv[1] === "string" &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedAsMain = ((): boolean => {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry === "") return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+})();
 
 if (invokedAsMain) {
   runDaemonMain().catch((err) => {
