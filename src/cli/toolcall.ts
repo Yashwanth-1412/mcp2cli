@@ -1,5 +1,6 @@
-import { statsPath } from "../core/paths.js";
-import type { ExecutionBackend, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cacheDir, statsPath } from "../core/paths.js";
+import type { ExecutionBackend, ResourceTemplateDef, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
 import { backendKind, createBackend } from "./backend.js";
 import type { FsContext } from "../core/types.js";
 import { expandedResolvedServer } from "../registry/resolve.js";
@@ -14,7 +15,7 @@ import {
 import { coerceFlagValue, compileToolParams, validateArgs } from "../schema/schema.js";
 import { loadSchemaCache, saveSchemaCache, schemaHash } from "../schema/cache.js";
 import type { SchemaCacheEntry } from "../schema/cache.js";
-import { appendEvent, readEvents } from "../stats/stats.js";
+import { appendEvent } from "../stats/stats.js";
 import { expandStringMap, lookupFromRecord } from "./envexpand.js";
 import { CliError, err, out, readStdinText, stdoutIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
@@ -200,6 +201,30 @@ function emitJson(io: CliIo, value: unknown): string {
   return text;
 }
 
+function resourcesHelpText(serverId: string): string {
+  return [
+    `Usage: mcp2cli ${serverId} resources`,
+    `       mcp2cli ${serverId} resources templates`,
+    `       mcp2cli ${serverId} resources <uri>`,
+    "",
+    "List all resources and resource templates, list templates only,",
+    "or read one resource by URI.",
+    "Output is JSON (pretty-printed when stdout is a TTY).",
+    "",
+  ].join("\n");
+}
+
+function promptsHelpText(serverId: string): string {
+  return [
+    `Usage: mcp2cli ${serverId} prompts`,
+    `       mcp2cli ${serverId} prompts <name> [--arg k=v ...]`,
+    "",
+    "List all prompts, or get one prompt by name with --arg k=v arguments.",
+    "Output is JSON (pretty-printed when stdout is a TTY).",
+    "",
+  ].join("\n");
+}
+
 async function runResources(
   ctx: FsContext,
   io: CliIo,
@@ -207,6 +232,10 @@ async function runResources(
   second: string | undefined,
   rest: string[],
 ): Promise<number> {
+  if (second === "--help" || second === "-h") {
+    io.stdout(resourcesHelpText(server.id));
+    return 0;
+  }
   const backend = createBackend(ctx, server);
   const kind = backendKind(ctx, server);
   const expanded = expandedResolvedServer(ctx, server);
@@ -220,10 +249,20 @@ async function runResources(
       }
       const startedAt = Date.now();
       try {
-        const [resources, templates] = await Promise.all([
+        // listResources is required; templates are best-effort (a server
+        // may support resources but not templates).
+        const [resourcesResult, templatesResult] = await Promise.allSettled([
           backend.listResources(expanded),
           backend.listResourceTemplates(expanded),
         ]);
+        if (resourcesResult.status === "rejected") throw resourcesResult.reason;
+        const resources = resourcesResult.value;
+        let templates: ResourceTemplateDef[] = [];
+        if (templatesResult.status === "fulfilled") {
+          templates = templatesResult.value;
+        } else {
+          err(io, `mcp2cli: templates unavailable: ${messageOf(templatesResult.reason)}`);
+        }
         const text = emitJson(io, { resources, templates });
         await recordCall(ctx, {
           serverId: server.id,
@@ -343,6 +382,10 @@ async function runPrompts(
   second: string | undefined,
   rest: string[],
 ): Promise<number> {
+  if (second === "--help" || second === "-h") {
+    io.stdout(promptsHelpText(server.id));
+    return 0;
+  }
   const backend = createBackend(ctx, server);
   const kind = backendKind(ctx, server);
   const expanded = expandedResolvedServer(ctx, server);
@@ -466,6 +509,15 @@ export async function runToolCall(
   }
   const parsed = parseToolArgs(rawArgs, tool, { stdinText });
 
+  // --timeout overrides the per-call timeout for both backends: the daemon
+  // backend reads it from the propagated ctx env per request, and the
+  // direct backend resolves it from process env at construction (bridged
+  // below). Server env expansion still uses the original ctx.
+  const callCtx: FsContext =
+    parsed.output.timeoutMs !== undefined
+      ? { ...ctx, env: { ...ctx.env, MCP2CLI_TIMEOUT_MS: String(parsed.output.timeoutMs) } }
+      : ctx;
+
   // Registry defaults fill unset params (explicit flags win). Raw string
   // defaults are coerced like flags; the "selected" sentinel is deferred
   // to live resolution below.
@@ -487,11 +539,20 @@ export async function runToolCall(
     }
   }
 
-  const backend = createBackend(ctx, server);
-  const kind = backendKind(ctx, server);
+  // Bridge --timeout into the process env for backends constructed here:
+  // DirectSpawnBackend resolves its default timeout from
+  // MCP2CLI_TIMEOUT_MS at construction (the daemon backend reads the
+  // propagated ctx env per request). Restored in the finally below.
+  const prevTimeoutEnv = process.env.MCP2CLI_TIMEOUT_MS;
+  if (parsed.output.timeoutMs !== undefined) {
+    process.env.MCP2CLI_TIMEOUT_MS = String(parsed.output.timeoutMs);
+  }
+  const backend = createBackend(callCtx, server);
+  const kind = backendKind(callCtx, server);
   const expanded = expandedResolvedServer(ctx, server);
 
-  await resolveSelectedValues(backend, expanded, server, tool, parsed.values);
+  try {
+    await resolveSelectedValues(backend, expanded, server, tool, parsed.values);
 
   const validation = validateArgs(tool, parsed.values);
   if (!validation.ok) {
@@ -528,7 +589,7 @@ export async function runToolCall(
         1,
       );
     }
-    const refreshed = await tryRefreshTools(ctx, server);
+    const refreshed = await tryRefreshTools(callCtx, server);
     if (!refreshed || refreshed.schemaHash === cache.schemaHash) {
       await finish(0, false, false, messageOf(error));
       await backend.dispose();
@@ -559,14 +620,12 @@ export async function runToolCall(
 
   // One-time hint: direct spawn reboots stateful servers per call (browser
   // allow-prompts, lost console/network history). The daemon keeps the
-  // connection (and its history) alive across calls.
+  // connection (and its history) alive across calls. Tracked per server in
+  // a marker file so restarts/stats resets don't re-trigger it.
   if (kind === "direct") {
     try {
-      const events = await readEvents(statsPath(ctx));
-      const directCount = events.filter(
-        (e) => e.serverId === server.id && e.backend === "direct",
-      ).length;
-      if (directCount === 2) {
+      const count = bumpDirectTipCount(ctx, server.id);
+      if (count === 2) {
         err(
           io,
           `tip: direct spawn for "${server.id}" loses stateful session history (console/network/page state); ` +
@@ -574,7 +633,7 @@ export async function runToolCall(
         );
       }
     } catch {
-      // Stats are best-effort; never fail the call because of the tip.
+      // Tips are best-effort; never fail the call because of the tip.
     }
   }
 
@@ -584,6 +643,40 @@ export async function runToolCall(
   }
   io.stdout(`${text}\n`);
   return 0;
+  } finally {
+    if (parsed.output.timeoutMs !== undefined) {
+      if (prevTimeoutEnv === undefined) delete process.env.MCP2CLI_TIMEOUT_MS;
+      else process.env.MCP2CLI_TIMEOUT_MS = prevTimeoutEnv;
+    }
+  }
+}
+
+/**
+ * Per-server direct-spawn call counter for the one-time daemon tip.
+ * Reads `tips/<serverId>.direct.json` ({count}), increments, writes back.
+ * Missing/corrupt markers count as 0. Returns the new count.
+ */
+function bumpDirectTipCount(ctx: FsContext, serverId: string): number {
+  const safeId = serverId.replace(/[^A-Za-z0-9._-]/g, "_");
+  const dir = cacheDir(ctx) + "/tips";
+  const path = `${dir}/${safeId}.direct.json`;
+  let count = 0;
+  try {
+    const raw = readFileSync(path, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "object" && parsed !== null) {
+      const value = (parsed as Record<string, unknown>).count;
+      if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+        count = value;
+      }
+    }
+  } catch {
+    count = 0;
+  }
+  count += 1;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path, JSON.stringify({ count }), "utf8");
+  return count;
 }
 
 function shapeResult(

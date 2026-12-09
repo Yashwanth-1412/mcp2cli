@@ -35,6 +35,8 @@ export interface ToolOutputOptions {
   fields: string[];
   head?: number;
   maxBytes?: number;
+  /** Per-call timeout in milliseconds (overrides MCP2CLI_TIMEOUT_MS). */
+  timeoutMs?: number;
   /** Print string results verbatim instead of JSON-quoted. */
   text: boolean;
   /** json: apply known text-shape parsers + fenced-JSON parsing. text: verbatim strings. */
@@ -54,7 +56,7 @@ export interface ParseToolArgsOptions {
 }
 
 /** Output option names (their `--` flags) available on every tool call. */
-export const OUTPUT_OPTION_NAMES = ["pretty", "raw", "fields", "head", "max-bytes", "text", "format"] as const;
+export const OUTPUT_OPTION_NAMES = ["pretty", "raw", "fields", "head", "max-bytes", "text", "format", "timeout"] as const;
 
 export type OutputOptionName = (typeof OUTPUT_OPTION_NAMES)[number];
 
@@ -304,6 +306,16 @@ export function parseToolArgs(
           i = next;
           break;
         }
+        case "timeout": {
+          const { value, next } = takeValue(name, inlineValue, i);
+          const parsed = parseWholeNumber(value, name);
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            throw new CliError(`flag ${name}: expected a positive integer`);
+          }
+          output.timeoutMs = parsed;
+          i = next;
+          break;
+        }
         case "format": {
           const { value, next } = takeValue(name, inlineValue, i);
           if (value !== "json" && value !== "text") {
@@ -479,6 +491,7 @@ export function toolHelpText(
   optLine("fields", "  --fields a,b.c        Project output down to dotted field paths.");
   optLine("head", "  --head N              Keep the first N array elements.");
   optLine("max-bytes", "  --max-bytes N         Truncate output to N UTF-8 bytes.");
+  optLine("timeout", "  --timeout <ms>        Per-call timeout in milliseconds (or MCP2CLI_TIMEOUT_MS).");
   for (const name of shadowed) {
     lines.push(
       name === "format"
