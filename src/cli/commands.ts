@@ -2,8 +2,8 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createBackend } from "./backend.js";
-import { skillsStoreDir, statsPath } from "../core/paths.js";
-import type { ExecutionBackend, FsContext } from "../core/types.js";
+import { registryPath, skillsStoreDir, statsPath } from "../core/paths.js";
+import type { ExecutionBackend, FsContext, ToolDef, Transport } from "../core/types.js";
 import type { DiscoveredServer } from "../core/types.js";
 import {
   fingerprint,
@@ -13,6 +13,7 @@ import {
   mergeDiscovered,
   removeServer,
   saveRegistry,
+  slugify,
   upsertServer,
 } from "../registry/registry.js";
 import type { Registry } from "../registry/registry.js";
@@ -48,6 +49,7 @@ export const TOP_COMMANDS = [
   "remove",
   "update",
   "alias",
+  "add",
 ] as const;
 
 /** Warn when a registry id collides with a built-in command name. */
@@ -123,6 +125,24 @@ async function askYesNo(io: CliIo, question: string): Promise<boolean> {
   } finally {
     rl.close();
   }
+}
+
+/**
+ * Persist one converted server: registry upsert, schema cache, and generated
+ * skills (canonical store plus the `<cwd>/.agents` copy). Shared by `init`
+ * (per discovered server) and `add` (per manually defined server).
+ */
+export function convertAndStore(
+  ctx: FsContext,
+  _io: CliIo,
+  def: ServerDef,
+  tools: ToolDef[],
+): void {
+  const registry = loadRegistry(ctx);
+  upsertServer(registry, def);
+  saveRegistry(ctx, registry);
+  saveSchemaCache(ctx, def.id, tools);
+  writeSkillFiles(ctx, def, tools);
 }
 
 export async function runInit(
@@ -205,8 +225,7 @@ export async function runInit(
 
   for (const server of merged) {
     const tools = toolsByFingerprint.get(server.fingerprint) ?? [];
-    saveSchemaCache(ctx, server.id, tools);
-    writeSkillFiles(ctx, server, tools);
+    convertAndStore(ctx, io, server, tools);
   }
 
   for (const warning of reservedNameWarnings(registry)) {
@@ -235,6 +254,311 @@ export async function runInit(
     out(io, `  Skills written to ${skillsStoreDir(ctx)}/${first.id}/ (+ agent copy at .agents/skills/${first.id}/)`);
   }
   return merged.length > 0 ? 0 : 1;
+}
+
+// --- add --------------------------------------------------------------------
+
+/** Names that cannot become a server id (built-in / reserved top-level commands). */
+const ADD_RESERVED_NAMES = new Set<string>([...TOP_COMMANDS, "help"]);
+
+/** Options for `mcp2cli add <name>` (mirrors the commander flags in main.ts). */
+export interface AddOptions {
+  url?: string;
+  header?: string[];
+  oauth?: boolean;
+  command?: string;
+  arg?: string[];
+  env?: string[];
+  stdio?: string;
+  cwd?: string;
+  noProbe?: boolean;
+  force?: boolean;
+}
+
+/**
+ * Split a shell-like command line into words. Supports single quotes
+ * (literal), double quotes (backslash escapes `"`, `$`, `` ` ``, `\` and
+ * newline), and backslash escapes outside quotes. Throws CliError (exit 2)
+ * on unterminated quotes.
+ */
+export function splitShellWords(input: string): string[] {
+  const words: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+  let i = 0;
+  const push = (): void => {
+    if (hasToken) {
+      words.push(current);
+      current = "";
+      hasToken = false;
+    }
+  };
+  while (i < input.length) {
+    const c = input[i]!;
+    if (inSingle) {
+      if (c === "'") {
+        inSingle = false;
+      } else {
+        current += c;
+      }
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (c === '"') {
+        inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (c === "\\" && i + 1 < input.length) {
+        const next = input[i + 1]!;
+        if (next === "$" || next === "`" || next === '"' || next === "\\" || next === "\n") {
+          current += next;
+          i += 2;
+          continue;
+        }
+      }
+      current += c;
+      i += 1;
+      continue;
+    }
+    if (c === "'") {
+      inSingle = true;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = true;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 < input.length) {
+        current += input[i + 1]!;
+        hasToken = true;
+        i += 2;
+      } else {
+        // Trailing backslash: nothing to escape; drop it.
+        i += 1;
+      }
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v") {
+      push();
+      i += 1;
+      continue;
+    }
+    current += c;
+    hasToken = true;
+    i += 1;
+  }
+  if (inSingle || inDouble) {
+    throw new CliError("mcp2cli: --stdio has an unterminated quote", 2);
+  }
+  push();
+  return words;
+}
+
+/** Parse `--header K:V` (split on the FIRST colon; the value may contain colons). */
+function parseHeaderEntry(raw: string): [string, string] {
+  const idx = raw.indexOf(":");
+  if (idx <= 0) {
+    throw new CliError(
+      `mcp2cli: invalid --header ${JSON.stringify(raw)}; expected K:V (e.g. --header "Authorization: Bearer TOKEN")`,
+      2,
+    );
+  }
+  const key = raw.slice(0, idx).trim();
+  if (!key) {
+    throw new CliError(
+      `mcp2cli: invalid --header ${JSON.stringify(raw)}; expected K:V`,
+      2,
+    );
+  }
+  let value = raw.slice(idx + 1);
+  // Tolerate the conventional "K: V" spacing with a single leading space.
+  if (value.startsWith(" ")) value = value.slice(1);
+  return [key, value];
+}
+
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Parse `--env K=V` (split on the FIRST `=`). */
+function parseEnvEntry(raw: string): [string, string] {
+  const idx = raw.indexOf("=");
+  if (idx <= 0) {
+    throw new CliError(
+      `mcp2cli: invalid --env ${JSON.stringify(raw)}; expected K=V (e.g. --env TOKEN=secret)`,
+      2,
+    );
+  }
+  const key = raw.slice(0, idx).trim();
+  if (!ENV_KEY_PATTERN.test(key)) {
+    throw new CliError(
+      `mcp2cli: invalid --env ${JSON.stringify(raw)}; expected K=V with a valid env name`,
+      2,
+    );
+  }
+  return [key, raw.slice(idx + 1)];
+}
+
+/**
+ * Manually add a server that exists in no harness config. Exactly one of
+ * `--url`, `--stdio` or `--command` is required. The registry id is
+ * `slugify(name)`; conflicts are resolved before any probe, and a failed
+ * probe saves nothing (unless `--no-probe`).
+ *
+ * Manual add is explicit user intent: no project-approval gate applies
+ * (unlike `init`, which prompts before probing project-scope servers).
+ */
+export async function runAdd(
+  ctx: FsContext,
+  io: CliIo,
+  name: string,
+  opts: AddOptions = {},
+): Promise<number> {
+  const id = slugify(name);
+  if (!/[a-zA-Z0-9]/.test(name)) {
+    throw new CliError(
+      `mcp2cli: invalid server name ${JSON.stringify(name)} (slug is empty); pick another name`,
+      2,
+    );
+  }
+  if (ADD_RESERVED_NAMES.has(id)) {
+    throw new CliError(
+      `mcp2cli: server name ${JSON.stringify(name)} collides with built-in command "${id}"; pick another name`,
+      2,
+    );
+  }
+
+  const transportCount =
+    (opts.url !== undefined ? 1 : 0) +
+    (opts.stdio !== undefined ? 1 : 0) +
+    (opts.command !== undefined ? 1 : 0);
+  if (transportCount !== 1) {
+    throw new CliError(
+      "mcp2cli: add requires exactly one of --url, --stdio or --command " +
+        '(usage: mcp2cli add <name> --url <url> | --stdio "<cmd>" | --command <exe> [--arg ...])',
+      2,
+    );
+  }
+  if (opts.oauth && opts.url === undefined) {
+    throw new CliError("mcp2cli: --oauth requires --url", 2);
+  }
+
+  let transport: Transport;
+  let oauth: boolean | undefined;
+  if (opts.url !== undefined) {
+    if (opts.cwd !== undefined) {
+      throw new CliError("mcp2cli: --cwd only applies to stdio servers (--stdio/--command)", 2);
+    }
+    const headers: Record<string, string> = {};
+    for (const raw of opts.header ?? []) {
+      const [key, value] = parseHeaderEntry(raw);
+      headers[key] = value;
+    }
+    transport = { kind: "http", url: opts.url, headers };
+    if (opts.oauth) oauth = true;
+  } else {
+    let command: string;
+    let args: string[];
+    const env: Record<string, string> = {};
+    if (opts.stdio !== undefined) {
+      const words = splitShellWords(opts.stdio);
+      let cursor = 0;
+      // Leading KEY=VALUE tokens before the executable become env.
+      while (cursor < words.length) {
+        const word = words[cursor]!;
+        const eq = word.indexOf("=");
+        if (eq <= 0 || !ENV_KEY_PATTERN.test(word.slice(0, eq))) break;
+        env[word.slice(0, eq)] = word.slice(eq + 1);
+        cursor += 1;
+      }
+      const rest = words.slice(cursor);
+      if (rest.length === 0) {
+        throw new CliError(
+          "mcp2cli: --stdio must include a command (env-only input has no executable)",
+          2,
+        );
+      }
+      command = rest[0]!;
+      args = rest.slice(1);
+    } else {
+      command = opts.command!;
+      args = [...(opts.arg ?? [])];
+    }
+    for (const raw of opts.env ?? []) {
+      const [key, value] = parseEnvEntry(raw);
+      env[key] = value;
+    }
+    transport =
+      opts.cwd !== undefined
+        ? { kind: "stdio", command, args, env, cwd: opts.cwd }
+        : { kind: "stdio", command, args, env };
+  }
+
+  const def: ServerDef = {
+    id,
+    name,
+    transport,
+    enabled: true,
+    sourceRefs: [{ harness: "manual", path: registryPath(ctx), key: name, scope: "global" }],
+    fingerprint: fingerprint(transport),
+    ...(oauth === true ? { oauth: true as const } : {}),
+  };
+
+  // Conflict handling BEFORE any probe (probes spawn processes / hit network).
+  const registry = loadRegistry(ctx);
+  const sameFingerprint = registry.servers.find(
+    (server) => server.fingerprint === def.fingerprint,
+  );
+  if (sameFingerprint) {
+    out(io, `Server already added as "${sameFingerprint.id}" (same configuration).`);
+    return 0;
+  }
+  if (getServer(registry, id) && !opts.force) {
+    throw new CliError(
+      `mcp2cli: server id "${id}" already exists with a different configuration; ` +
+        "re-run with --force to replace it",
+      2,
+    );
+  }
+
+  let tools: ToolDef[];
+  if (opts.noProbe) {
+    tools = [];
+  } else {
+    const backend = createBackend(ctx);
+    try {
+      tools = await backend.listTools(serverWithExpandedEnv(def, ctx));
+    } catch (error) {
+      err(io, `mcp2cli: cannot reach server "${id}": ${shortError(error)}`);
+      return 1;
+    } finally {
+      await backend.dispose();
+    }
+  }
+
+  if (getServer(registry, id)) {
+    // --force replace: drop stale skill files so removed tools leave no
+    // orphaned reference pages behind.
+    removeSkillFiles(ctx, id);
+  }
+  convertAndStore(ctx, io, def, tools);
+
+  out(io, `Added server "${id}".`);
+  out(io, "");
+  out(io, "Next steps:");
+  out(io, `  mcp2cli ${id} --list`);
+  if (tools.length > 0) {
+    out(io, `  mcp2cli ${id} ${tools[0]!.name} --help`);
+  }
+  out(io, `  Skills written to ${skillsStoreDir(ctx)}/${id}/ (+ agent copy at .agents/skills/${id}/)`);
+  return 0;
 }
 
 // --- list -------------------------------------------------------------------

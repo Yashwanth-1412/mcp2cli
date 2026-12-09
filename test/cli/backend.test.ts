@@ -9,16 +9,16 @@ function ctx(env: Record<string, string>): FsContext {
 }
 
 describe("oauth header resolver", () => {
-  it("is undefined unless MCP2CLI_OAUTH enables it, and never fires for stdio", async () => {
+  it("is always defined and self-gates: {} for stdio, and for http without flag/env", async () => {
     const { createOAuthHeaderResolver, oauthEnabledFromEnv } = await import(
       "../../src/auth/oauth.js"
     );
     expect(oauthEnabledFromEnv({})).toBe(false);
     expect(oauthEnabledFromEnv({ MCP2CLI_OAUTH: "1" })).toBe(true);
-    expect(createOAuthHeaderResolver(ctx({}))).toBeUndefined();
-    const resolver = createOAuthHeaderResolver(ctx({ MCP2CLI_OAUTH: "auto" }));
-    expect(resolver).toBeDefined();
-    const headers = await resolver!({
+    // Defined even when OAuth is off globally; the resolver gates per server.
+    const off = createOAuthHeaderResolver(ctx({}));
+    expect(off).toBeDefined();
+    const stdioHeaders = await off!({
       id: "local",
       name: "local",
       enabled: true,
@@ -26,7 +26,30 @@ describe("oauth header resolver", () => {
       fingerprint: "x",
       transport: { kind: "stdio", command: "srv", args: [], env: {} },
     });
-    expect(headers).toEqual({});
+    expect(stdioHeaders).toEqual({});
+    // No network: an unreachable http URL with oauth:false resolves to {}
+    // without any discovery/login attempt.
+    const httpHeaders = await off!({
+      id: "remote",
+      name: "remote",
+      enabled: true,
+      sourceRefs: [],
+      fingerprint: "y",
+      transport: { kind: "http", url: "http://127.0.0.1:1/mcp", headers: {} },
+      oauth: false,
+    });
+    expect(httpHeaders).toEqual({});
+    const on = createOAuthHeaderResolver(ctx({ MCP2CLI_OAUTH: "auto" }));
+    expect(on).toBeDefined();
+    const onStdio = await on!({
+      id: "local",
+      name: "local",
+      enabled: true,
+      sourceRefs: [],
+      fingerprint: "x",
+      transport: { kind: "stdio", command: "srv", args: [], env: {} },
+    });
+    expect(onStdio).toEqual({});
   });
 });
 

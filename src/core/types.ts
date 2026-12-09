@@ -61,6 +61,12 @@ export interface ServerDef {
   sourceRefs: SourceRef[];
   /** Hash of canonical transport definition; used for dedupe/conflict detection. */
   fingerprint: string;
+  /**
+   * Opt-in OAuth for remote HTTP servers added manually (`mcp2cli add --oauth`).
+   * When true, the auth header resolver attempts a Bearer token for this
+   * server even if OAuth is not enabled globally via the environment.
+   */
+  oauth?: boolean;
 }
 
 /** One tool as advertised by an MCP server (`tools/list` entry). */

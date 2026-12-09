@@ -30,5 +30,5 @@ export function createBackend(ctx: FsContext): ExecutionBackend {
     });
   }
   const auth = createOAuthHeaderResolver(ctx);
-  return new DirectSpawnBackend(auth ? { auth } : {});
+  return new DirectSpawnBackend({ auth });
 }

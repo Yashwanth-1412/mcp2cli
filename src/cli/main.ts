@@ -7,6 +7,7 @@ import { getServer, loadRegistry } from "../registry/registry.js";
 import { loadSchemaCache } from "../schema/cache.js";
 import {
   TOP_COMMANDS,
+  runAdd,
   runAlias,
   runDoctor,
   runInit,
@@ -48,6 +49,11 @@ const RESERVED_AND_BUILTIN = new Set<string>([
   "--version",
   "-V",
 ]);
+
+/** Accumulator for repeatable commander options (`--header`, `--arg`, `--env`). */
+function collect(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
 
 export function buildProgram(ctx: FsContext, io: CliIo): Command {
   const program = new Command();
@@ -129,6 +135,63 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .action(async (server: string, shortName?: string) => {
       programExitCode = await runAlias(ctx, io, server, shortName);
     });
+
+  program
+    .command("add")
+    .description(
+      "Manually add a server that exists in no harness config. " +
+        "Manual add is explicit user intent: the server is probed and converted " +
+        "without the project-approval gate used by init.",
+    )
+    .argument("<name>", "Server name (slugified to the registry id)")
+    .option("--url <url>", "Remote Streamable HTTP server URL")
+    .option(
+      "--header <kv>",
+      'HTTP header as K:V (repeatable; split on the first colon, e.g. --header "Authorization: Bearer TOKEN")',
+      collect,
+      [] as string[],
+    )
+    .option("--oauth", "Opt this server into OAuth Bearer auth (only with --url)")
+    .option("--command <exe>", "Local executable to spawn")
+    .option("--arg <value>", "Argument for --command (repeatable)", collect, [] as string[])
+    .option("--env <kv>", "Environment variable as K=V (repeatable)", collect, [] as string[])
+    .option(
+      "--stdio <cmdline>",
+      'Shell-like command line (quotes/backslashes supported; leading KEY=VALUE tokens become env)',
+    )
+    .option("--cwd <dir>", "Working directory for stdio servers")
+    .option("--no-probe", "Save without verifying reachability")
+    .option("--force", "Replace an existing entry with the same id")
+    .action(
+      async (
+        name: string,
+        options: {
+          url?: string;
+          header?: string[];
+          oauth?: boolean;
+          command?: string;
+          arg?: string[];
+          env?: string[];
+          stdio?: string;
+          cwd?: string;
+          probe?: boolean;
+          force?: boolean;
+        },
+      ) => {
+        programExitCode = await runAdd(ctx, io, name, {
+          ...(options.url !== undefined ? { url: options.url } : {}),
+          ...(options.header !== undefined ? { header: options.header } : {}),
+          ...(options.oauth !== undefined ? { oauth: options.oauth } : {}),
+          ...(options.command !== undefined ? { command: options.command } : {}),
+          ...(options.arg !== undefined ? { arg: options.arg } : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.stdio !== undefined ? { stdio: options.stdio } : {}),
+          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+          ...(options.probe === false ? { noProbe: true } : {}),
+          ...(options.force !== undefined ? { force: options.force } : {}),
+        });
+      },
+    );
 
   return program;
 }
