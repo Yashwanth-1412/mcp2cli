@@ -174,6 +174,7 @@ parseable.
 | `--fields a,b.c` | Project objects down to the listed dotted paths. Arrays are projected element-wise; missing paths are omitted. |
 | `--head N` | Keep the first `N` elements of a top-level array. |
 | `--max-bytes N` | Cap output at `N` UTF-8 bytes and append `…[truncated]`. This applies to the serialized output, so a truncated payload is for inspection, not for `jq`. |
+| `--timeout <ms>` | Per-call timeout in milliseconds (positive integer). Defaults to `MCP2CLI_TIMEOUT_MS` or 30s. |
 
 ## Migrating from your current setup
 
