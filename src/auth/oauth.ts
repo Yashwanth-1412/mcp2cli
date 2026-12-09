@@ -47,7 +47,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { posix, win32 } from "node:path";
-import { mkdir, writeFile, readFile, chmod, rm } from "node:fs/promises";
+import { mkdir, writeFile, readFile, chmod, rm, stat } from "node:fs/promises";
 import { cacheDir } from "../core/paths.js";
 import type { FsContext, ServerDef } from "../core/types.js";
 import type {
@@ -719,6 +719,15 @@ export class McpOAuthProvider implements OAuthClientProvider {
     return readJsonFile<StoredTokens>(tokensPath(this.opts.ctx, this.opts.serverUrl));
   }
 
+  /**
+   * Stored login status: persisted tokens + cached discovery only. Never
+   * touches the network and never starts a login. Used by
+   * `mcp2cli login --status`.
+   */
+  async status(): Promise<StoredLoginStatus> {
+    return storedStatus(this.opts.ctx, this.opts.serverUrl);
+  }
+
   /** Load cached discovery, or run discovery and cache it. */
   async ensureDiscovery(): Promise<DiscoveryCache> {
     const cached = await readJsonFile<DiscoveryCache>(
@@ -1018,6 +1027,78 @@ export function isExpired(stored: StoredTokens | undefined, nowSec?: number): bo
   if (!stored?.access_token) return true;
   if (stored.expires_at === undefined) return false;
   return (nowSec ?? Math.floor(Date.now() / 1000)) >= stored.expires_at;
+}
+
+/**
+ * Stored login status for one MCP server, derived from persisted tokens +
+ * cached discovery WITHOUT any network access and WITHOUT starting a login.
+ * `loggedIn` is true only when a non-expired access token is stored.
+ */
+export interface StoredLoginStatus {
+  loggedIn: boolean;
+  /** ISO timestamp of token expiry, when the stored token carries one. */
+  expiresAt?: string;
+  /** True when no usable token exists (none stored, or stored but expired). */
+  expired?: boolean;
+  /** Scopes from the stored token, else from cached discovery metadata. */
+  scopes?: string[];
+  /** Cached authorization-server base URL, when discovery has run. */
+  authorizationServer?: string;
+}
+
+/**
+ * Read the stored login status for a server URL. Purely local: reads the
+ * persisted `tokens.json` + `discovery.json` for the server's oauth dir.
+ */
+export async function storedStatus(
+  ctx: FsContext,
+  serverUrl: string,
+): Promise<StoredLoginStatus> {
+  const [tokens, discovery] = await Promise.all([
+    readJsonFile<StoredTokens>(tokensPath(ctx, serverUrl)),
+    readJsonFile<DiscoveryCache>(discoveryPath(ctx, serverUrl)),
+  ]);
+  const status: StoredLoginStatus = { loggedIn: false };
+  if (discovery?.authorizationServerUrl) {
+    status.authorizationServer = discovery.authorizationServerUrl;
+  }
+  const scopesRaw =
+    tokens?.scope ??
+    discovery?.resourceMetadata?.scopes_supported?.join(" ") ??
+    discovery?.authorizationServerMetadata?.scopes_supported?.join(" ");
+  if (scopesRaw) {
+    const list = scopesRaw.split(/\s+/).filter((s) => s.length > 0);
+    if (list.length > 0) status.scopes = list;
+  }
+  if (!tokens?.access_token) {
+    status.expired = true;
+    return status;
+  }
+  if (tokens.expires_at !== undefined) {
+    status.expiresAt = new Date(tokens.expires_at * 1000).toISOString();
+  }
+  const expired = isExpired(tokens);
+  status.expired = expired;
+  status.loggedIn = !expired;
+  return status;
+}
+
+/**
+ * Delete all stored OAuth state (tokens, client registration, discovery)
+ * for a server URL. Returns true when anything was stored.
+ */
+export async function clearStoredCredentials(
+  ctx: FsContext,
+  serverUrl: string,
+): Promise<boolean> {
+  const dir = oauthDirFor(ctx, serverUrl);
+  try {
+    await stat(dir);
+  } catch {
+    return false;
+  }
+  await rm(dir, { recursive: true, force: true });
+  return true;
 }
 
 /**

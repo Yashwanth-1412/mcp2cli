@@ -12,6 +12,8 @@ import {
   runDoctor,
   runInit,
   runList,
+  runLogin,
+  runLogout,
   runRemove,
   runScan,
   runStats,
@@ -134,6 +136,30 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .argument("[shortName]", "Short name (defaults to <server>)")
     .action(async (server: string, shortName?: string) => {
       programExitCode = await runAlias(ctx, io, server, shortName);
+    });
+
+  program
+    .command("login")
+    .description(
+      "Log in to a remote HTTP server with OAuth (explicit opt-in; " +
+        "prints stored status with --status without touching the network)",
+    )
+    .argument("<server>", "Server id")
+    .option("--manual", "Headless mode: print the authorize URL and paste back the redirect URL")
+    .option("--status", "Show stored login status only (no network, no login)")
+    .action(async (server: string, options: { manual?: boolean; status?: boolean }) => {
+      programExitCode = await runLogin(ctx, io, server, {
+        ...(options.manual !== undefined ? { manual: options.manual } : {}),
+        ...(options.status !== undefined ? { status: options.status } : {}),
+      });
+    });
+
+  program
+    .command("logout")
+    .description("Delete stored OAuth credentials for a server")
+    .argument("<server>", "Server id")
+    .action(async (server: string) => {
+      programExitCode = await runLogout(ctx, io, server);
     });
 
   program

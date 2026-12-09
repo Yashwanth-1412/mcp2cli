@@ -28,6 +28,12 @@ import { aggregate, readEvents, resetStats } from "../stats/stats.js";
 import { discoverServers, formatTable } from "./discover.js";
 import type { DiscoveredWithFile } from "./discover.js";
 import { expandedResolvedServer, resolveServerForExecution } from "../registry/resolve.js";
+import {
+  McpOAuthProvider,
+  clearStoredCredentials,
+  storedStatus,
+} from "../auth/oauth.js";
+import type { StoredLoginStatus } from "../auth/oauth.js";
 import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { removeSkillFiles, writeSkillFiles } from "./skillwrite.js";
@@ -50,6 +56,8 @@ export const TOP_COMMANDS = [
   "update",
   "alias",
   "add",
+  "login",
+  "logout",
 ] as const;
 
 /** Warn when a registry id collides with a built-in command name. */
@@ -847,5 +855,192 @@ export async function runAlias(
   if (!pathEntries.includes(binDir)) {
     err(io, `warning: ${binDir} is not on PATH; add it to use "${short}" directly.`);
   }
+  return 0;
+}
+
+// --- login / logout ---------------------------------------------------------
+
+/** Options for `mcp2cli login <server>` (mirrors the commander flags in main.ts). */
+export interface LoginOptions {
+  /** Headless mode: print the authorize URL, paste back the redirect URL. */
+  manual?: boolean;
+  /** Print the stored login status only (no network, no login). */
+  status?: boolean;
+  /**
+   * Test seam: build the OAuth provider for a server URL. Receives the
+   * resolved manual callback (undefined for loopback mode) so tests can
+   * compose it with a mock fetch function. Defaults to the real
+   * `McpOAuthProvider` (plus `opener` when given).
+   */
+  providerFactory?: (
+    serverUrl: string,
+    manualCallback: ((authorizeUrl: string) => Promise<string>) | undefined,
+  ) => McpOAuthProvider;
+  /** Browser opener override for loopback mode (tests). */
+  opener?: (url: string) => void | Promise<void>;
+  /** Manual-mode callback override (tests). */
+  manualCallback?: (authorizeUrl: string) => Promise<string>;
+}
+
+/** Origin + pathname only (no query, hash, or credentials) for status display. */
+function displayServerUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    const path = u.pathname === "/" || u.pathname === "" ? "" : u.pathname;
+    return `${u.origin}${path}`;
+  } catch {
+    return url;
+  }
+}
+
+function printStoredStatus(
+  io: CliIo,
+  serverId: string,
+  url: string,
+  status: StoredLoginStatus,
+): void {
+  out(io, `Server: ${serverId}`);
+  out(io, `URL: ${displayServerUrl(url)}`);
+  out(io, `Logged in: ${status.loggedIn ? "yes" : "no"}`);
+  out(io, `Expires: ${status.expiresAt ?? "never"}`);
+  out(io, `Scopes: ${status.scopes?.join(" ") ?? "-"}`);
+  out(io, `Authorization server: ${status.authorizationServer ?? "-"}`);
+}
+
+/**
+ * Default headless callback for `--manual`: prints the authorize URL, then
+ * resolves with the redirect URL the user pastes back (via `io.readLine`,
+ * else the first non-empty `io.stdinText` line for tests).
+ */
+function defaultManualCallback(io: CliIo): (authorizeUrl: string) => Promise<string> {
+  return async (authorizeUrl: string) => {
+    out(io, "Open this URL in your browser:");
+    out(io, authorizeUrl);
+    err(io, "Paste the redirect URL you were sent to:");
+    if (io.readLine) {
+      const line = (await io.readLine()).trim();
+      if (line !== "") return line;
+      throw new CliError(
+        "mcp2cli: no redirect URL pasted; re-run login and complete the browser step",
+        2,
+      );
+    }
+    if (io.stdinText !== undefined) {
+      const line = io.stdinText
+        .split(/\r?\n/)
+        .map((entry) => entry.trim())
+        .find((entry) => entry.length > 0);
+      if (line) return line;
+      throw new CliError(
+        "mcp2cli: no redirect URL on stdin; paste the URL you were sent to",
+        2,
+      );
+    }
+    throw new CliError(
+      "mcp2cli: cannot read the pasted redirect URL (no interactive input); " +
+        "re-run in a TTY or pipe the redirect URL via --stdin",
+      2,
+    );
+  };
+}
+
+/**
+ * Explicit interactive login for one remote HTTP server. Unlike tool calls
+ * (which only resolve OAuth when `MCP2CLI_OAUTH` or `server.oauth` opts in),
+ * this command is always opt-in. `--status` prints stored state only.
+ */
+export async function runLogin(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+  opts: LoginOptions = {},
+): Promise<number> {
+  if (opts.manual && opts.status) {
+    throw new CliError("mcp2cli: --manual and --status are mutually exclusive", 2);
+  }
+  const registry = loadRegistry(ctx);
+  const server = getServer(registry, serverId);
+  if (!server) {
+    throw new CliError(
+      `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+      2,
+    );
+  }
+  if (opts.status) {
+    if (server.transport.kind !== "http") {
+      out(io, `Server: ${server.id}`);
+      out(io, "Transport: stdio (OAuth login only applies to remote HTTP servers).");
+      out(io, "Logged in: no");
+      return 0;
+    }
+    printStoredStatus(io, server.id, server.transport.url, await storedStatus(ctx, server.transport.url));
+    return 0;
+  }
+  if (server.transport.kind !== "http") {
+    throw new CliError(
+      `mcp2cli: server "${serverId}" is not a remote HTTP server (stdio transport); ` +
+        'OAuth login only applies to HTTP servers added with "mcp2cli add --url".',
+      2,
+    );
+  }
+  const url = server.transport.url;
+  const manualCallback = opts.manual
+    ? (opts.manualCallback ?? defaultManualCallback(io))
+    : opts.manualCallback;
+  const factory =
+    opts.providerFactory ??
+    ((serverUrl: string, cb: ((authorizeUrl: string) => Promise<string>) | undefined) =>
+      new McpOAuthProvider({
+        ctx,
+        serverUrl,
+        ...(opts.opener ? { opener: opts.opener } : {}),
+        ...(cb ? { manualCallback: cb } : {}),
+      }));
+  const provider = factory(url, manualCallback);
+  if (!opts.manual) {
+    err(io, `Opening browser to log in to "${serverId}"...`);
+    err(io, `If no browser opens, re-run with: mcp2cli login ${serverId} --manual`);
+  }
+  try {
+    await provider.login();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    err(io, `mcp2cli: login failed for "${serverId}": ${message.split("\n", 1)[0]}`);
+    return 1;
+  }
+  // Tokens are persisted by the provider; summarize from stored state only
+  // (never echo tokens or the pasted redirect URL, which carries the code).
+  const status = await provider.status();
+  out(io, `Logged in to "${serverId}".`);
+  out(io, `Expires: ${status.expiresAt ?? "never"}`);
+  out(io, `Scopes: ${status.scopes?.join(" ") ?? "-"}`);
+  return 0;
+}
+
+/** Delete stored OAuth state for one server (tokens, client, discovery). */
+export async function runLogout(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+): Promise<number> {
+  const registry = loadRegistry(ctx);
+  const server = getServer(registry, serverId);
+  if (!server) {
+    throw new CliError(
+      `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+      2,
+    );
+  }
+  if (server.transport.kind !== "http") {
+    out(io, `No stored credentials for "${serverId}" (stdio transport keeps no OAuth state).`);
+    return 0;
+  }
+  const cleared = await clearStoredCredentials(ctx, server.transport.url);
+  out(
+    io,
+    cleared
+      ? `Logged out from "${serverId}" (stored credentials cleared).`
+      : `No stored credentials for "${serverId}".`,
+  );
   return 0;
 }
