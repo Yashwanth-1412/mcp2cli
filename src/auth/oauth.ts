@@ -1139,12 +1139,18 @@ export function oauthEnabledFromEnv(env: Record<string, string | undefined>): bo
 /**
  * Shared header resolver used by both backends (DirectSpawn `auth` hook and
  * the daemon's http transport): one provider per server URL, tokens resolved
- * fresh per operation (cached -> refresh -> interactive login, see
- * {@link getAuthorizationHeader}). Always returns a resolver; the resolver
- * self-gates per server: stdio servers never trigger discovery/login, and
- * http servers only resolve a Bearer token when OAuth is enabled globally
- * in ctx.env or opted in per server (`server.oauth === true`). Otherwise it
- * returns {} without any network or login attempt.
+ * fresh per operation (cached -> refresh only, see
+ * {@link getAuthorizationHeader}). The resolver-built providers are
+ * deliberately NON-interactive (`allowInteractive: false`): a tool call must
+ * never open a browser or block on a login prompt — a missing/unrefreshable
+ * token resolves to no header and the server answers 401 instead. The one
+ * interactive entry point is the explicit `mcp2cli login` command, which
+ * constructs its provider directly (not via this factory) and calls
+ * `login()`. Always returns a resolver; the resolver self-gates per server:
+ * stdio servers never trigger discovery/login, and http servers only resolve
+ * a Bearer token when OAuth is enabled globally in ctx.env or opted in per
+ * server (`server.oauth === true`). Otherwise it returns {} without any
+ * network or login attempt.
  */
 export function createOAuthHeaderResolver(
   ctx: FsContext,
@@ -1157,7 +1163,7 @@ export function createOAuthHeaderResolver(
     const url = server.transport.url;
     let provider = providers.get(url);
     if (!provider) {
-      provider = new McpOAuthProvider({ ctx, serverUrl: url });
+      provider = new McpOAuthProvider({ ctx, serverUrl: url, allowInteractive: false });
       providers.set(url, provider);
     }
     const header = await getAuthorizationHeader(provider);

@@ -31,6 +31,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `init` installs these by default (`--no-slash` opts out) and — on a TTY —
   prompts whether to also mute converted servers (default No); `--mute`
   mutes non-interactively, and `--yes` never implies mute.
+- Fuzzy "Did you mean" suggestions for mistyped server/tool names,
+  `daemon status --json`, a `doctor` env inventory (`MCP2CLI_*` set/unset,
+  names only), `--timeout 0` to disable timeouts, and a
+  [shell-scripting guide](docs/shell-scripting.md).
+
+### Fixed
+
+- Muted Claude/Cursor servers with env/header secrets resolve credentials
+  from the mute backup, so `mcp2cli <server> <tool>` keeps working while
+  muted; mute backups are `0600` in a `0700` dir and harness config writes
+  are atomic (temp + rename, mode preserved).
+- `unmute` works from the mute manifest alone; `remove` unmutes first so
+  removal never strands a disabled harness entry.
+- Tool calls no longer launch an interactive OAuth browser (only
+  `mcp2cli login` does); the daemon honors per-request `--timeout` above
+  its default, treats `0` as disabled, and evicts HTTP clients on
+  401/403/5xx instead of reusing stale sessions.
+- Re-running `init` preserves per-server `defaults`/`daemon`/`oauth`;
+  `update` recomputes the transport fingerprint; `doctor --json` is valid
+  JSON on an empty registry; generated skill references reuse the CLI's
+  schema compiler (`$ref`/`Optional` render correctly); `alias` shims are
+  marker-guarded, name-validated, and correct on Windows; legacy project
+  skill copies are only deleted when mcp2cli-managed.
 
 ## [0.1.0] - 2026-12-09
 

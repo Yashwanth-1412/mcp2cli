@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { posix, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
@@ -94,7 +103,7 @@ function serializeConfigFile(path: string, doc: Record<string, unknown>): string
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-function loadManifest(ctx: FsContext, serverId: string): MuteManifest | undefined {
+export function loadManifest(ctx: FsContext, serverId: string): MuteManifest | undefined {
   try {
     const parsed = JSON.parse(
       readFileSync(joinFor(ctx, mutedDir(ctx, serverId), "manifest.json"), "utf8"),
@@ -102,6 +111,42 @@ function loadManifest(ctx: FsContext, serverId: string): MuteManifest | undefine
     return parsed.version === 1 && Array.isArray(parsed.files) ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+let atomicReplaceCounter = 0;
+
+/**
+ * Atomically replace `targetPath` with `data`: write a temp file in the
+ * same directory, then rename over the target, so a crash mid-write can
+ * never leave a truncated harness config. When `mode` is omitted the
+ * existing file's mode is preserved (`statSync & 0o777`), defaulting to
+ * `0o600` for a not-yet-existing target. The temp file is removed on
+ * failure (and after a successful rename it no longer exists).
+ */
+function atomicReplaceSync(
+  ctx: FsContext,
+  targetPath: string,
+  data: string | Buffer,
+  mode?: number,
+): void {
+  void ctx;
+  let effectiveMode = mode;
+  if (effectiveMode === undefined) {
+    try {
+      effectiveMode = statSync(targetPath).mode & 0o777;
+    } catch {
+      effectiveMode = 0o600;
+    }
+  }
+  atomicReplaceCounter += 1;
+  const tmpPath = `${targetPath}.mcp2cli-tmp-${process.pid}-${atomicReplaceCounter}`;
+  try {
+    writeFileSync(tmpPath, data, { mode: effectiveMode });
+    renameSync(tmpPath, targetPath);
+  } finally {
+    // No-op after a successful rename (tmpPath is gone); cleans up on failure.
+    rmSync(tmpPath, { force: true });
   }
 }
 
@@ -186,10 +231,10 @@ export async function runMute(
     }
 
     const backupFile = `original-${index}-${basenameFor(ctx, ref.path)}`;
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(joinFor(ctx, dir, backupFile), original);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(joinFor(ctx, dir, backupFile), original, { mode: 0o600 });
     const mutated = serializeConfigFile(ref.path, doc);
-    writeFileSync(ref.path, mutated, "utf8");
+    atomicReplaceSync(ctx, ref.path, mutated);
     files.push({
       path: ref.path,
       harness: ref.harness,
@@ -229,8 +274,11 @@ export async function runMute(
     mutedAt: new Date().toISOString(),
     files,
   };
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(joinFor(ctx, dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(joinFor(ctx, dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
 
   // The skill is the replacement context: make sure it is linked.
   installServerSkill(ctx, serverId);
@@ -259,8 +307,8 @@ export async function runUnmute(
   serverId: string,
   opts: MuteOptions = {},
 ): Promise<number> {
-  const server = requireServer(ctx, serverId);
-  void server;
+  // No registry lookup: unmute works from the manifest alone, so it still
+  // restores configs even if the registry entry was removed while muted.
   const manifest = loadManifest(ctx, serverId);
   if (!manifest) {
     if (opts.json) {
@@ -290,7 +338,7 @@ export async function runUnmute(
 
     if (currentBytes && sha256(currentBytes) === file.mutatedSha256) {
       // Untouched since mute: restore byte-identical.
-      writeFileSync(file.path, backupBytes);
+      atomicReplaceSync(ctx, file.path, backupBytes);
       continue;
     }
 
@@ -324,7 +372,7 @@ export async function runUnmute(
     } else {
       container[file.key] = JSON.parse(JSON.stringify(backupEntry)) as Record<string, unknown>;
     }
-    writeFileSync(file.path, serializeConfigFile(file.path, currentDoc), "utf8");
+    atomicReplaceSync(ctx, file.path, serializeConfigFile(file.path, currentDoc));
   }
 
   if (failures.length > 0) {

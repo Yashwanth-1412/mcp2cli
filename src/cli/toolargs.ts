@@ -35,7 +35,10 @@ export interface ToolOutputOptions {
   fields: string[];
   head?: number;
   maxBytes?: number;
-  /** Per-call timeout in milliseconds (overrides MCP2CLI_TIMEOUT_MS). */
+  /**
+   * Per-call timeout in milliseconds (overrides MCP2CLI_TIMEOUT_MS).
+   * 0 disables the timeout.
+   */
   timeoutMs?: number;
   /** Print string results verbatim instead of JSON-quoted. */
   text: boolean;
@@ -317,8 +320,10 @@ export function parseToolArgs(
         case "timeout": {
           const { value, next } = takeValue(name, inlineValue, i);
           const parsed = parseWholeNumber(value, name);
-          if (!Number.isInteger(parsed) || parsed <= 0) {
-            throw new CliError(`flag ${name}: expected a positive integer`);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw new CliError(
+              `flag ${name}: expected a non-negative integer (0 disables the timeout)`,
+            );
           }
           output.timeoutMs = parsed;
           i = next;
@@ -500,7 +505,7 @@ export function toolHelpText(
   optLine("fields", "  --fields a,b.c        Project output down to dotted field paths.");
   optLine("head", "  --head N              Keep the first N array elements.");
   optLine("max-bytes", "  --max-bytes N         Truncate output to N UTF-8 bytes.");
-  optLine("timeout", "  --timeout <ms>        Per-call timeout in milliseconds (or MCP2CLI_TIMEOUT_MS).");
+  optLine("timeout", "  --timeout <ms>        Per-call timeout in milliseconds (0 = no timeout; or MCP2CLI_TIMEOUT_MS).");
   for (const name of shadowed) {
     lines.push(
       name === "format"

@@ -13,7 +13,7 @@ import {
   parseProcessList,
   probeTcpPort,
 } from "./diag.js";
-import { registryPath, skillsStoreDir, statsPath } from "../core/paths.js";
+import { cacheDir, registryPath, skillsStoreDir, statsPath } from "../core/paths.js";
 import type { ExecutionBackend, FsContext, ToolDef, Transport } from "../core/types.js";
 import type { DiscoveredServer } from "../core/types.js";
 import {
@@ -49,7 +49,7 @@ import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
 import { skillInstallName, skillLinkStatus } from "../skills/install.js";
-import { runMute, runSlash } from "./mute.js";
+import { loadManifest, runMute, runSlash, runUnmute } from "./mute.js";
 
 /**
  * Static top-level commands: scan / init / list / doctor / stats /
@@ -320,6 +320,20 @@ export async function runInit(
 
   const registry = loadRegistry(ctx);
   for (const server of merged) {
+    // Preserve user prefs across re-init: carry defaults/daemon/oauth from
+    // the existing entry when the freshly discovered def lacks them.
+    const existing = getServer(registry, server.id);
+    if (existing) {
+      if (server.defaults === undefined && existing.defaults !== undefined) {
+        server.defaults = { ...existing.defaults };
+      }
+      if (server.daemon === undefined && existing.daemon !== undefined) {
+        server.daemon = existing.daemon;
+      }
+      if (server.oauth === undefined && existing.oauth !== undefined) {
+        server.oauth = existing.oauth;
+      }
+    }
     upsertServer(registry, server);
   }
   saveRegistry(ctx, registry);
@@ -892,6 +906,29 @@ export interface DoctorDuplicateResult {
   needles: string[];
 }
 
+/** Env vars doctor inventories (names + set/unset only, never values). */
+const DOCTOR_ENV_KEYS = [
+  "MCP2CLI_TIMEOUT_MS",
+  "MCP2CLI_DAEMON",
+  "MCP2CLI_DAEMON_TTL_MS",
+  "MCP2CLI_CONFIG_DIR",
+  "MCP2CLI_CACHE_DIR",
+] as const;
+
+function doctorEnvInventory(ctx: FsContext): Record<string, boolean> {
+  const env: Record<string, boolean> = {};
+  for (const key of DOCTOR_ENV_KEYS) {
+    env[key] = ctx.env[key] !== undefined;
+  }
+  return env;
+}
+
+function printDoctorEnv(ctx: FsContext, io: CliIo): void {
+  for (const [key, isSet] of Object.entries(doctorEnvInventory(ctx))) {
+    out(io, `env ${key}: ${isSet ? "set" : "unset"}`);
+  }
+}
+
 export async function runDoctor(
   ctx: FsContext,
   io: CliIo,
@@ -900,7 +937,35 @@ export async function runDoctor(
   const registry: Registry = loadRegistry(ctx);
   const servers = listServers(registry);
   if (servers.length === 0) {
+    if (opts.json) {
+      const daemonInfo = await daemonPing(ctx);
+      io.stdout(
+        `${JSON.stringify(
+          {
+            servers: [],
+            daemon: daemonInfo.running
+              ? {
+                  running: true,
+                  pid: daemonInfo.pid,
+                  socketPath: daemonInfo.socketPath,
+                  idleRemainingMs: daemonInfo.idleRemainingMs,
+                  clients: daemonInfo.clients,
+                  servers: daemonInfo.servers,
+                }
+              : { running: false, socketPath: daemonInfo.socketPath },
+            skills: {},
+            cdp: [],
+            duplicates: [],
+            env: doctorEnvInventory(ctx),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
     out(io, 'No converted servers yet. Run "mcp2cli init" first.');
+    printDoctorEnv(ctx, io);
     return 0;
   }
   for (const warning of reservedNameWarnings(registry)) {
@@ -1068,6 +1133,7 @@ export async function runDoctor(
           skills,
           cdp,
           duplicates,
+          env: doctorEnvInventory(ctx),
         },
         null,
         2,
@@ -1099,6 +1165,7 @@ export async function runDoctor(
     } else {
       out(io, `daemon: not running (socket ${daemon.socketPath})`);
     }
+    printDoctorEnv(ctx, io);
     for (const server of servers) {
       const cdpEntry = cdpByServer.get(server.id);
       if (cdpEntry) {
@@ -1218,6 +1285,31 @@ export async function runRemove(
       `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
       1,
     );
+  }
+  // Muted servers have disabled harness entries whose backups live in the
+  // mute manifest; removing mcp2cli state first would strand them disabled
+  // with no way to restore. Unmute first, and abort if that fails.
+  const manifest = loadManifest(ctx, serverId);
+  if (manifest) {
+    const mutedDir = join(cacheDir(ctx), "muted", serverId);
+    let unmuteCode: number;
+    try {
+      unmuteCode = await runUnmute(ctx, io, serverId);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new CliError(
+        `server "${serverId}" is muted and could not be unmuted (${reason}); ` +
+          `fix with mcp2cli unmute ${serverId} (manifest kept at ${mutedDir}) then remove again`,
+        1,
+      );
+    }
+    if (unmuteCode !== 0) {
+      throw new CliError(
+        `server "${serverId}" is muted and could not be unmuted (unmute exited ${unmuteCode}); ` +
+          `fix with mcp2cli unmute ${serverId} (manifest kept at ${mutedDir}) then remove again`,
+        1,
+      );
+    }
   }
   removeServer(registry, serverId);
   saveRegistry(ctx, registry);
@@ -1631,9 +1723,26 @@ export async function runDaemon(
   ctx: FsContext,
   io: CliIo,
   action: string = "status",
+  opts: { json?: boolean } = {},
 ): Promise<number> {
   if (action === "status") {
     const status = await daemonPing(ctx);
+    if (opts.json) {
+      io.stdout(
+        `${JSON.stringify(
+          {
+            running: status.running,
+            pid: status.pid,
+            socketPath: status.socketPath,
+            idleRemainingMs: status.idleRemainingMs,
+            servers: status.servers,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
     if (!status.running) {
       out(io, `daemon: not running (socket ${status.socketPath})`);
       return 0;
@@ -1782,6 +1891,13 @@ export async function runAlias(
   serverId: string,
   shortName?: string,
 ): Promise<number> {
+  const short = shortName ?? serverId;
+  if (!/^[A-Za-z0-9._-]+$/.test(short) || short === "." || short === "..") {
+    throw new CliError(
+      `mcp2cli: invalid alias name ${JSON.stringify(short)}; use only letters, digits, ".", "_" or "-" (and not "." or "..")`,
+      2,
+    );
+  }
   const registry = loadRegistry(ctx);
   if (!getServer(registry, serverId)) {
     throw new CliError(
@@ -1789,24 +1905,55 @@ export async function runAlias(
       1,
     );
   }
-  const short = shortName ?? serverId;
-  if (short.includes("/") || short.includes("\\") || short === "") {
-    throw new CliError(`invalid alias name ${JSON.stringify(short)}`);
-  }
   const bin = resolveBinary();
+  if (ctx.platform === "win32" && bin.includes('"')) {
+    throw new CliError(
+      `mcp2cli: cannot create Windows alias shim: binary path ${JSON.stringify(bin)} contains a double quote`,
+      2,
+    );
+  }
   const binDir = join(ctx.home, ".local", "bin");
   mkdirSync(binDir, { recursive: true, mode: 0o755 });
   const shimPath = join(binDir, short);
-  writeFileSync(shimPath, `#!/bin/sh\nexec "${bin}" "${serverId}" "$@"\n`, {
-    mode: 0o755,
-  });
+  // Never clobber a foreign file (mirrors installBinaryShim's marker guard):
+  // refuse when a destination exists without our marker. Checked for every
+  // destination first, so a refusal writes nothing.
+  const destinations =
+    ctx.platform === "win32" ? [shimPath, `${shimPath}.cmd`] : [shimPath];
+  for (const dest of destinations) {
+    if (existsSync(dest)) {
+      let content = "";
+      try {
+        content = readFileSync(dest, "utf8");
+      } catch {
+        content = "";
+      }
+      if (!content.includes(SHIM_MARKER)) {
+        throw new CliError(
+          `mcp2cli: ${dest} already exists and is not a mcp2cli-managed shim; refusing to overwrite (existing file left untouched)`,
+          1,
+        );
+      }
+    }
+  }
+  writeFileSync(
+    shimPath,
+    `#!/bin/sh\n${SHIM_MARKER} — regenerated by "mcp2cli alias"\nexec ${shellQuote(bin)} ${shellQuote(serverId)} "$@"\n`,
+    {
+      mode: 0o755,
+    },
+  );
   try {
     chmodSync(shimPath, 0o755);
   } catch {
     // Non-fatal (e.g. Windows/FAT semantics); the shebang shim still exists.
   }
   if (ctx.platform === "win32") {
-    writeFileSync(shimPath + ".cmd", `@echo off\r\n"${bin}" "${serverId}" %*\r\n`, "utf8");
+    writeFileSync(
+      `${shimPath}.cmd`,
+      `@echo off\r\nREM ${SHIM_MARKER} — regenerated by "mcp2cli alias"\r\nnode "${bin}" "${serverId}" %*\r\n`,
+      "utf8",
+    );
     out(io, `Wrote Windows shim ${shimPath}.cmd as well (POSIX sh shim at ${shimPath}).`);
   }
   out(io, `Alias created: ${shimPath} -> mcp2cli ${serverId}`);

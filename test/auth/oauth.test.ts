@@ -17,6 +17,7 @@ import type { FsContext, ServerDef } from "../../src/core/types.js";
 import {
   McpOAuthProvider,
   buildAuthorizeUrl,
+  createOAuthHeaderResolver,
   discover,
   getAuthorizationHeader,
   handleCallbackUrl,
@@ -422,6 +423,31 @@ describe("getAuthorizationHeader", () => {
     const { ctx } = await freshCtx();
     const provider = quietProvider(ctx, { allowInteractive: false });
     await expect(getAuthorizationHeader(provider)).resolves.toBeUndefined();
+  });
+
+  it("resolver-built provider is non-interactive: missing token resolves {} fast, no discovery", async () => {
+    const { ctx } = await freshCtx();
+    const resolver = createOAuthHeaderResolver(ctx);
+    const server: ServerDef = {
+      id: "remote",
+      name: "remote",
+      transport: { kind: "http", url: mcpUrl(), headers: {} },
+      enabled: true,
+      sourceRefs: [],
+      fingerprint: "test",
+      oauth: true,
+    };
+    const hitsBefore =
+      state.resourcePathHits + state.resourceRootHits + state.openidHits + state.oauthAsHits;
+    const started = Date.now();
+    // Regression: the tool-call/daemon resolver must never fall through to an
+    // interactive browser login (which would block for minutes). With no
+    // stored token it resolves {} immediately and touches no network.
+    await expect(resolver(server)).resolves.toEqual({});
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(
+      state.resourcePathHits + state.resourceRootHits + state.openidHits + state.oauthAsHits,
+    ).toBe(hitsBefore);
   });
 
   it("returns undefined for expired unrefreshable tokens when allowInteractive is false", async () => {

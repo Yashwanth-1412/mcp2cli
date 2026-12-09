@@ -401,6 +401,126 @@ describe("daemon client retention on app errors", () => {
   }, TIMEOUT);
 });
 
+describe("daemon per-request timeout", () => {
+  // Daemon default (3s) < slow_tool sleep (4s) < per-request/socket budget:
+  // the call only succeeds if the outer withRequestTimeout race honors the
+  // per-request timeoutMs instead of the daemon default. The connect phase
+  // uses the daemon default separately and is fast (local fixture spawn).
+  async function callSlowTool(timeoutMs: number): Promise<{ ok: boolean; text?: string }> {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: 3000 });
+    handles.push(handle);
+    const res = await sendDaemonRequest(
+      handle.socketPath,
+      {
+        id: `slow-${timeoutMs}`,
+        token: handle.token,
+        op: "callTool",
+        server: fixtureServer(),
+        tool: "slow_tool",
+        args: { ms: 4000 },
+        timeoutMs,
+      },
+      15_000,
+    );
+    if (!res.ok) return { ok: false };
+    const result = res.result as { content: { text?: string }[] };
+    return { ok: true, text: result.content[0]?.text };
+  }
+
+  it("honors a per-request timeoutMs greater than the daemon default", async () => {
+    const res = await callSlowTool(12_000);
+    expect(res).toEqual({ ok: true, text: "ok" });
+  }, TIMEOUT);
+
+  it("treats timeoutMs 0 as disabled (no timeout at any layer)", async () => {
+    const res = await callSlowTool(0);
+    expect(res).toEqual({ ok: true, text: "ok" });
+  }, TIMEOUT);
+});
+
+describe("daemon client eviction on positive error codes", () => {
+  // Minimal stdio MCP server whose tools/call answers a JSON-RPC error with
+  // positive code 401 (mirroring StreamableHTTPError, which carries the HTTP
+  // status as .code). Positive codes >= 400 must evict the cached client.
+  const MINI_SERVER = `
+let buf = "";
+function reply(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    if (!line.trim()) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { continue; }
+    if (msg.method === "initialize") {
+      reply({ jsonrpc: "2.0", id: msg.id, result: {
+        protocolVersion: msg.params?.protocolVersion ?? "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "mini", version: "1" },
+      } });
+    } else if (msg.id === undefined || msg.id === null) {
+      continue;
+    } else if (msg.method === "tools/list") {
+      reply({ jsonrpc: "2.0", id: msg.id, result: {
+        tools: [{ name: "mini_tool", description: "mini", inputSchema: { type: "object", properties: {} } }],
+      } });
+    } else if (msg.method === "tools/call") {
+      reply({ jsonrpc: "2.0", id: msg.id, error: { code: 401, message: "synthetic unauthorized boom" } });
+    } else {
+      reply({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not found" } });
+    }
+  }
+});
+`;
+
+  it("drops the cached client after a positive-code (401) app error", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    const mini: ServerDef = {
+      id: "mini",
+      name: "mini",
+      transport: {
+        kind: "stdio",
+        command: process.execPath,
+        args: ["-e", MINI_SERVER],
+        env: {},
+        cwd: process.cwd(),
+      },
+      enabled: true,
+      sourceRefs: [],
+      fingerprint: "mini-v1",
+    };
+    const listed = await sendDaemonRequest(
+      handle.socketPath,
+      { id: "mini-list", token: handle.token, op: "listTools", server: mini },
+      10_000,
+    );
+    expect(listed.ok).toBe(true);
+    expect(handle.clientCount()).toBe(1);
+
+    const called = await sendDaemonRequest(
+      handle.socketPath,
+      {
+        id: "mini-call",
+        token: handle.token,
+        op: "callTool",
+        server: mini,
+        tool: "mini_tool",
+        args: {},
+      },
+      10_000,
+    );
+    expect(called.ok).toBe(false);
+    if (!called.ok) expect(called.error).toContain("synthetic unauthorized boom");
+    // Code 401 (>= 400) is an HTTP-layer failure: the client is evicted.
+    expect(handle.clientCount()).toBe(0);
+  }, TIMEOUT);
+});
+
 describe("daemon stderr tail", () => {
   it("attaches the server stderr tail to connect errors", async () => {
     const ctx = await makeTempCtx();

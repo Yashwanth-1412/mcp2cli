@@ -360,11 +360,19 @@ describe("--timeout flag", () => {
   );
 
   it(
-    "rejects --timeout 0 and --timeout abc with code 2",
+    "accepts --timeout 0 (no timeout) and rejects --timeout -1/abc with code 2",
     async () => {
       const { ctx } = makeCtx({ MCP2CLI_DAEMON: "off" });
       seedRegistry(ctx);
-      for (const bad of ["0", "abc"]) {
+      const ioZero = memIo();
+      expect(
+        await main(
+          ["node", "mcp2cli", "fixture", "scripted", "--timeout", "0"],
+          ctx,
+          ioZero,
+        ),
+      ).toBe(0);
+      for (const bad of ["-1", "abc"]) {
         const io = memIo();
         expect(
           await main(

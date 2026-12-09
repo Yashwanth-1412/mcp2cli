@@ -1,12 +1,28 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { main } from "../../src/cli/main.js";
 import type { CliIo } from "../../src/cli/io.js";
-import { registryPath } from "../../src/core/paths.js";
-import { saveRegistry } from "../../src/registry/registry.js";
+import { cacheDir, registryPath } from "../../src/core/paths.js";
+import {
+  fingerprint,
+  SOURCE_REF_SENTINEL,
+  saveRegistry,
+} from "../../src/registry/registry.js";
+import { expandedResolvedServer } from "../../src/registry/resolve.js";
+import { saveSchemaCache } from "../../src/schema/cache.js";
 import type { FsContext, ServerDef } from "../../src/core/types.js";
+
+const FIXTURE_SCRIPT = join(process.cwd(), "test", "fixtures", "server.ts");
 
 function makeCtx(): { ctx: FsContext; tmp: string } {
   const tmp = mkdtempSync(join(tmpdir(), "mcp2cli-mute-test-"));
@@ -637,5 +653,101 @@ describe("mute/unmute interactive + --json (two ways)", () => {
     expect(io.errText()).toContain("bogus");
     expect(io.errText().split("Mute which servers?").length - 1).toBe(2);
     expect(readEnabled(cfgPath)).toBe(false);
+  });
+});
+
+describe("mute seams (P0-1 fallback, P0-2 permissions, P0-3a manifest-only unmute)", () => {
+  it(
+    "P0-1: a muted Claude server with env secrets still resolves from the backup, and the CLI still calls it",
+    async () => {
+      const { ctx } = makeCtx();
+      ctx.env.MCP2CLI_DAEMON = "off";
+      const cfgPath = join(ctx.home, ".claude.json");
+      const original = `${JSON.stringify(
+        {
+          mcpServers: {
+            fixture: {
+              command: "npx",
+              args: ["tsx", FIXTURE_SCRIPT],
+              env: { TOKEN: "placeholder-secret" },
+            },
+            other: { command: "other" },
+          },
+        },
+        null,
+        2,
+      )}\n`;
+      writeFileSync(cfgPath, original, "utf8");
+      const def = baseServer({
+        transport: {
+          kind: "stdio",
+          command: "npx",
+          args: ["tsx", FIXTURE_SCRIPT],
+          env: { TOKEN: SOURCE_REF_SENTINEL },
+        },
+        sourceRefs: [{ harness: "claude-code", path: cfgPath, key: "fixture", scope: "global" }],
+      });
+      seed(ctx, def);
+      // Seeded schema (feedback.test.ts pattern) so the CLI call below goes
+      // straight to the (direct-spawn) tool call without a probe spawn.
+      saveSchemaCache(ctx, "fixture", [
+        {
+          name: "echo_text",
+          description: "Echo text back with an uppercase variant.",
+          inputSchema: {
+            type: "object",
+            properties: { text: { type: "string" } },
+            required: ["text"],
+          },
+        },
+      ]);
+
+      expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+      const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+        mcpServers: Record<string, unknown>;
+      };
+      expect(muted.mcpServers.fixture).toBeUndefined();
+
+      // Mute removed the live entry, so resolution must fall back to the
+      // pre-mute backup instead of throwing.
+      const resolved = expandedResolvedServer(ctx, def);
+      expect(resolved.transport.kind).toBe("stdio");
+      if (resolved.transport.kind === "stdio") {
+        expect(resolved.transport.env.TOKEN).toBe("placeholder-secret");
+      }
+      // Fix 2 seam: the resolved def's fingerprint covers the live transport.
+      expect(resolved.fingerprint).toBe(fingerprint(resolved.transport));
+
+      const ioEcho = memIo();
+      expect(
+        await main(["node", "mcp2cli", "fixture", "echo_text", "--text", "hello"], ctx, ioEcho),
+      ).toBe(0);
+      expect(JSON.parse(ioEcho.outText())).toEqual({ text: "hello", upper: "HELLO" });
+    },
+    120_000,
+  );
+
+  it("P0-2: backup and manifest are 0600 inside a 0700 muted dir", async () => {
+    const { ctx } = makeCtx();
+    seedOpencodeFixture(ctx);
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+
+    const dir = join(cacheDir(ctx), "muted", "fixture");
+    const backupName = readdirSync(dir).find((name) => name.startsWith("original-"));
+    expect(backupName).toBeDefined();
+    expect(statSync(join(dir, backupName!)).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "manifest.json")).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+  });
+
+  it("P0-3a: unmute restores from the manifest alone after the registry entry is removed", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath, original } = seedOpencodeFixture(ctx);
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+
+    saveRegistry(ctx, { version: 1, servers: [] });
+    const io = memIo();
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, io)).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
   });
 });

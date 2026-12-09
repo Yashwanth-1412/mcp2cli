@@ -181,6 +181,52 @@ describe("init dedupe + disabled skip; doctor exit codes + --json", () => {
     expect(payload.servers[0]?.status).toBe("missing-cache");
   });
 
+  it("doctor --json with an empty registry emits the normal JSON shape with empty collections", async () => {
+    const { ctx } = makeCtx();
+    // No registry seeded: empty-registry doctor must still emit valid JSON.
+    const io = memIo();
+    const code = await main(["node", "mcp2cli", "doctor", "--offline", "--json"], ctx, io);
+    expect(code).toBe(0);
+
+    const payload = JSON.parse(io.outText()) as {
+      servers: unknown[];
+      daemon: { running: boolean; socketPath: string };
+      skills: Record<string, string[]>;
+      cdp: unknown[];
+      duplicates: unknown[];
+      env: Record<string, boolean>;
+    };
+    expect(Object.keys(payload)).toEqual([
+      "servers",
+      "daemon",
+      "skills",
+      "cdp",
+      "duplicates",
+      "env",
+    ]);
+    expect(payload.servers).toEqual([]);
+    expect(payload.skills).toEqual({});
+    expect(payload.cdp).toEqual([]);
+    expect(payload.duplicates).toEqual([]);
+    expect(payload.daemon.running).toBe(false);
+    expect(typeof payload.daemon.socketPath).toBe("string");
+    // Env inventory: names + booleans only, never values.
+    expect(Object.keys(payload.env).sort()).toEqual(
+      [
+        "MCP2CLI_CACHE_DIR",
+        "MCP2CLI_CONFIG_DIR",
+        "MCP2CLI_DAEMON",
+        "MCP2CLI_DAEMON_TTL_MS",
+        "MCP2CLI_TIMEOUT_MS",
+      ].sort(),
+    );
+    for (const value of Object.values(payload.env)) {
+      expect(typeof value).toBe("boolean");
+    }
+    expect(payload.env["MCP2CLI_CONFIG_DIR"]).toBe(true);
+    expect(payload.env["MCP2CLI_CACHE_DIR"]).toBe(true);
+  });
+
   it("doctor --offline exits 1 without a cache and 0 once updated", async () => {
     const { ctx } = makeCtx();
     saveRegistry(ctx, { version: 1, servers: [fixtureServer()] });

@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { skillsStoreDir } from "../core/paths.js";
 import type { FsContext, ServerDef, ToolDef } from "../core/types.js";
@@ -75,9 +75,11 @@ export function removeSkillFiles(ctx: FsContext, serverId: string): string[] {
     force: true,
   });
   // Legacy project-copy location (pre-linking builds used the plain id).
-  rmSync(join(ctx.cwd, ".agents", "skills", serverId), {
-    recursive: true,
-    force: true,
-  });
+  // That plain-id dir could also be a user's own skill, so only delete it
+  // when it carries the mcp2cli-managed marker file.
+  const legacyDir = join(ctx.cwd, ".agents", "skills", serverId);
+  if (existsSync(join(legacyDir, ".mcp2cli-managed"))) {
+    rmSync(legacyDir, { recursive: true, force: true });
+  }
   return unlinked;
 }

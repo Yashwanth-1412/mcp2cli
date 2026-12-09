@@ -15,6 +15,7 @@
  */
 
 import type { ServerDef, ToolDef } from "../core/types.js";
+import { compileToolParams, type ParamDef } from "../schema/schema.js";
 
 export interface SkillRenderOptions {
   /** CLI name used in examples. Defaults to "mcp2cli". */
@@ -271,7 +272,7 @@ function renderReference(tool: ToolDef, binary: string, serverId: string): strin
     lines.push("_No description provided._", "");
   }
 
-  const params = collectParams(tool.inputSchema);
+  const params = collectParams(tool);
   lines.push("## Parameters", "");
   if (params.length === 0) {
     lines.push("_No parameters._");
@@ -347,27 +348,38 @@ function exampleCommand(
   return `${binary} ${serverId} ${tool.name}${parts.length > 0 ? ` ${parts.join(" ")}` : ""}`;
 }
 
-function collectParams(inputSchema: Record<string, unknown> | undefined): ParamRow[] {
-  const schema = isRecord(inputSchema) ? inputSchema : {};
-  const properties = isRecord(schema.properties) ? schema.properties : {};
-  const requiredNames = new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((name): name is string => typeof name === "string")
-      : [],
-  );
+/**
+ * Parameter rows for a tool, compiled with the same {@link compileToolParams}
+ * the CLI uses — so `$ref`/`$defs` targets are inlined, `allOf` branches are
+ * merged (required unioned), and `anyOf: [X, null]` (Optional[X]) unwraps to
+ * X's concrete schema with requiredness cleared. The type label is still
+ * derived from the resolved subschema ({@link ParamDef.schema}) via the
+ * existing {@link displayType} rules, which preserves the established labels
+ * (a string enum reads `string`, `type: ["string", "null"]` reads
+ * `string | null`, a bare enum reads `enum`, leftover unions read `union`)
+ * while refs/allOf/Optional now resolve to their concrete types instead of
+ * `any`/`union`.
+ */
+function collectParams(tool: ToolDef): ParamRow[] {
+  // compileToolParams assumes a record schema; tolerate a missing/non-record
+  // inputSchema at runtime (the old hand-rolled path treated it as empty).
+  const normalized: ToolDef = {
+    ...tool,
+    inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : {},
+  };
+  return compileToolParams(normalized)
+    .map(paramToRow)
+    .sort((a, b) => codepointCompare(a.name, b.name));
+}
 
-  return Object.keys(properties)
-    .sort(codepointCompare)
-    .map((name) => {
-      const property = isRecord(properties[name]) ? properties[name] : {};
-      return {
-        name,
-        type: displayType(property),
-        required: requiredNames.has(name),
-        defaultValue: formatDefault(property.default),
-        enumChoices: formatEnum(property.enum),
-      };
-    });
+function paramToRow(param: ParamDef): ParamRow {
+  return {
+    name: param.name,
+    type: displayType(param.schema),
+    required: param.required,
+    defaultValue: formatDefault(param.default),
+    enumChoices: formatEnum(param.choices ?? param.schema["enum"]),
+  };
 }
 
 function collectOutputFields(

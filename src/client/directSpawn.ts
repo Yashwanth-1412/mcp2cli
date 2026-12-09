@@ -24,7 +24,7 @@ import {
 export interface DirectSpawnOptions {
   /**
    * Per-operation timeout in milliseconds, applied to connect + request via
-   * an AbortController. Defaults to 30s.
+   * an AbortController. Defaults to 30s; 0 (or Infinity) disables it.
    */
   timeoutMs?: number;
   clientName?: string;
@@ -56,8 +56,10 @@ const STDERR_TAIL_REPORT_CHARS = 2048;
 
 /**
  * Resolve the per-operation timeout: an explicit value wins, otherwise
- * `MCP2CLI_TIMEOUT_MS` (a positive integer) from the given env, else 30s.
- * Exported for reuse (daemon backend) and testing.
+ * `MCP2CLI_TIMEOUT_MS` (a non-negative integer) from the given env, else 30s.
+ * 0 is the disabled sentinel (no timeout) and passes through unchanged;
+ * invalid/negative env values fall back to the default. Exported for reuse
+ * (daemon backend) and testing.
  */
 export function resolveTimeoutMs(
   env: Record<string, string | undefined> = process.env,
@@ -65,9 +67,9 @@ export function resolveTimeoutMs(
 ): number {
   if (explicit !== undefined) return explicit;
   const raw = env.MCP2CLI_TIMEOUT_MS;
-  if (raw !== undefined) {
+  if (raw !== undefined && raw.trim() !== "") {
     const parsed = Number(raw);
-    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
   }
   return DEFAULT_TIMEOUT_MS;
 }
@@ -76,9 +78,16 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** AbortSignal that fires after `ms`; call `cancel` to disarm it. */
+/**
+ * AbortSignal that fires after `ms`; call `cancel` to disarm it. A
+ * non-positive or non-finite `ms` (0 / Infinity disabled sentinel) never
+ * fires and sets no timer.
+ */
 function withTimeout(ms: number): { signal: AbortSignal; cancel: () => void } {
   const controller = new AbortController();
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { signal: controller.signal, cancel: () => {} };
+  }
   const timer = setTimeout(() => controller.abort(), ms);
   // Don't keep the process alive just for the timeout handle.
   if (typeof timer.unref === "function") timer.unref();
@@ -122,6 +131,18 @@ export class DirectSpawnBackend implements ExecutionBackend {
     this.auth = opts.auth;
   }
 
+  /**
+   * Timeout passed to SDK request options. The disabled sentinel (0 /
+   * Infinity) must not reach the SDK: `timeout: 0` would abort every
+   * request immediately and Infinity overflows Node's timer. Omitting it
+   * lets the SDK apply its own default instead.
+   */
+  private get sdkTimeout(): number | undefined {
+    return this.timeoutMs > 0 && Number.isFinite(this.timeoutMs)
+      ? this.timeoutMs
+      : undefined;
+  }
+
   async listTools(server: ServerDef): Promise<ToolDef[]> {
     return this.withClient(
       server,
@@ -134,7 +155,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
           try {
             page = await client.listTools(cursor ? { cursor } : undefined, {
               signal,
-              timeout: this.timeoutMs,
+              timeout: this.sdkTimeout,
             });
           } catch (err) {
             throw new Error(
@@ -172,7 +193,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
         try {
           raw = await client.callTool({ name: toolName, arguments: args }, undefined, {
             signal,
-            timeout: this.timeoutMs,
+            timeout: this.sdkTimeout,
           });
         } catch (err) {
           throw new Error(
@@ -205,7 +226,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
         try {
           page = await client.listResources(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.timeoutMs,
+            timeout: this.sdkTimeout,
           });
         } catch (err) {
           throw new Error(
@@ -235,7 +256,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
         try {
           page = await client.listResourceTemplates(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.timeoutMs,
+            timeout: this.sdkTimeout,
           });
         } catch (err) {
           throw new Error(
@@ -264,7 +285,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
       try {
         raw = await client.readResource({ uri }, {
           signal,
-          timeout: this.timeoutMs,
+          timeout: this.sdkTimeout,
         });
       } catch (err) {
         throw new Error(
@@ -284,7 +305,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
         try {
           page = await client.listPrompts(cursor ? { cursor } : undefined, {
             signal,
-            timeout: this.timeoutMs,
+            timeout: this.sdkTimeout,
           });
         } catch (err) {
           throw new Error(
@@ -322,7 +343,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
       try {
         raw = await client.getPrompt({ name, arguments: toStringArgs(args) }, {
           signal,
-          timeout: this.timeoutMs,
+          timeout: this.sdkTimeout,
         });
       } catch (err) {
         throw new Error(
@@ -410,7 +431,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
         attempts: [() => makeStreamable(url, headers), () => makeSse(url, headers)],
         makeClient: () => this.newClient(),
         connect: (c, transport) =>
-          c.connect(transport, { signal, timeout: this.timeoutMs }),
+          c.connect(transport, { signal, timeout: this.sdkTimeout }),
         timeoutMs: this.timeoutMs,
         serverId: server.id,
         opName,
@@ -458,7 +479,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
       try {
         await client.connect(transport, {
           signal,
-          timeout: this.timeoutMs,
+          timeout: this.sdkTimeout,
         });
       } catch (err) {
         // createTransport errors already carry server context; avoid

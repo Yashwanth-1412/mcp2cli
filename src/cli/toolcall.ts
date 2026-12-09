@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { joinFor } from "../adapters/common.js";
 import { cacheDir, statsPath } from "../core/paths.js";
 import type { ExecutionBackend, ResourceTemplateDef, ServerDef, StatsEvent, ToolDef } from "../core/types.js";
 import { backendKind, createBackend } from "./backend.js";
@@ -34,6 +35,61 @@ import {
  */
 
 const RETRY_PATTERN = /-32602|not found|unknown tool/i;
+
+/**
+ * Levenshtein edit distance (case-insensitive). Small two-row DP, no
+ * dependency — used only for "did you mean" suggestions on unknown
+ * server/tool names.
+ */
+export function levenshteinDistance(a: string, b: string): number {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  if (left === right) return 0;
+  if (left.length === 0) return right.length;
+  if (right.length === 0) return left.length;
+  let previous = Array.from({ length: right.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j++) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      current.push(
+        Math.min(
+          current[j - 1]! + 1, // insertion
+          previous[j]! + 1, // deletion
+          previous[j - 1]! + cost, // substitution / match
+        ),
+      );
+    }
+    previous = current;
+  }
+  return previous[right.length]!;
+}
+
+/**
+ * Closest-name suggestions for `input`: candidates within edit distance 2
+ * (candidate length <= 6) or 3 (longer candidates), at most 3 results,
+ * sorted by distance then alphabetically. Duplicates are ignored.
+ */
+export function fuzzySuggestions(
+  input: string,
+  candidates: readonly string[],
+  maxSuggestions = 3,
+): string[] {
+  const seen = new Set<string>();
+  const scored: { name: string; distance: number }[] = [];
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    const distance = levenshteinDistance(input, candidate);
+    const threshold = candidate.length <= 6 ? 2 : 3;
+    if (distance <= threshold) scored.push({ name: candidate, distance });
+  }
+  scored.sort(
+    (x, y) =>
+      x.distance - y.distance || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0),
+  );
+  return scored.slice(0, Math.max(0, maxSuggestions)).map((entry) => entry.name);
+}
 
 /** Copy of `server` with `${VAR}` / `${VAR:-default}` refs expanded. */
 export function serverWithExpandedEnv(server: ServerDef, ctx: FsContext): ServerDef {
@@ -161,9 +217,18 @@ export async function runServerLevel(
     }
     return 0;
   }
+  const suggestions = fuzzySuggestions(
+    first,
+    cache.tools.map((tool) => tool.name),
+  );
+  const suggestionText =
+    suggestions.length > 0
+      ? ` Did you mean: ${suggestions.join(", ")}? For exact tool names, run \`mcp2cli search ${first}\` or \`mcp2cli ${server.id} --list\`.`
+      : "";
   throw new CliError(
     `unknown tool ${JSON.stringify(first)} for server "${server.id}" ` +
-      `(run \`mcp2cli ${server.id} --list\` to see available tools)`,
+      `(run \`mcp2cli ${server.id} --list\` to see available tools)` +
+      suggestionText,
     2,
   );
 }
@@ -491,8 +556,16 @@ export async function runToolCall(
     }
     if (!tool) {
       const names = cache.tools.map((entry) => entry.name).join(", ") || "(no tools cached)";
+      const suggestions = fuzzySuggestions(
+        toolName,
+        cache.tools.map((entry) => entry.name),
+      );
+      const suggestionText =
+        suggestions.length > 0
+          ? ` Did you mean: ${suggestions.join(", ")}? For exact tool names, run \`mcp2cli search ${toolName}\` or \`mcp2cli ${server.id} --list\`.`
+          : "";
       throw new CliError(
-        `unknown tool ${JSON.stringify(toolName)} for server "${server.id}". Available: ${names}`,
+        `unknown tool ${JSON.stringify(toolName)} for server "${server.id}". Available: ${names}${suggestionText}`,
         2,
       );
     }
@@ -642,8 +715,8 @@ export async function runToolCall(
  */
 function bumpDirectTipCount(ctx: FsContext, serverId: string): number {
   const safeId = serverId.replace(/[^A-Za-z0-9._-]/g, "_");
-  const dir = cacheDir(ctx) + "/tips";
-  const path = `${dir}/${safeId}.direct.json`;
+  const dir = joinFor(ctx, cacheDir(ctx), "tips");
+  const path = joinFor(ctx, dir, `${safeId}.direct.json`);
   let count = 0;
   try {
     const raw = readFileSync(path, "utf8");

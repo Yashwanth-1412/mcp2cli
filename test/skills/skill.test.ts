@@ -137,6 +137,42 @@ describe("renderSkill", () => {
     expect(deleteRef).toContain("| `repo` | string \\| null | yes | - | - |");
   });
 
+  it("resolves $defs/$ref params and unwraps anyOf-Optional params to concrete types", () => {
+    // Regression: collectParams used to hand-roll extraction, so $ref params
+    // rendered as `any` with no enum choices and anyOf [X, null] rendered as
+    // `union` (keeping the wrong required flag).
+    const refined: ToolDef = {
+      name: "refined_tool",
+      description: "Exercises $ref and Optional params.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          priority: { $ref: "#/$defs/Priority" },
+          mode: { $ref: "#/$defs/Mode" },
+          note: {
+            anyOf: [{ type: "string" }, { type: "null" }],
+            description: "Optional note",
+          },
+        },
+        required: ["priority", "mode", "note"],
+        $defs: {
+          Priority: { type: "integer", enum: [1, 2, 3] },
+          Mode: { type: "string", enum: ["fast", "slow"] },
+        },
+      },
+    };
+
+    const { references } = renderSkill(server, [refined]);
+    const ref = references.get("references/refined_tool.md")!;
+
+    expect(ref).toContain("| `priority` | integer | yes | - | 1, 2, 3 |");
+    expect(ref).toContain("| `mode` | string | yes | - | fast, slow |");
+    // Optional[string]: concrete type (not `union`), and not required even
+    // though the raw schema lists it in `required`.
+    expect(ref).toContain("| `note` | string | no | - | - |");
+    expect(ref).not.toContain("union");
+  });
+
   it("adds jq output hints only when an output schema is present", () => {
     const { references } = renderSkill(server, tools);
     const withSchema = references.get("references/search_repos.md")!;

@@ -80,7 +80,10 @@ export interface DaemonRequest {
   name?: string;
   /** Prompt arguments for `getPrompt`. */
   promptArgs?: Record<string, unknown>;
-  /** Per-request timeout in ms, overriding the daemon default for this call. */
+  /**
+   * Per-request timeout in ms, overriding the daemon default for this call.
+   * 0 (or Infinity) disables the timeout for this call.
+   */
   timeoutMs?: number;
 }
 
@@ -98,7 +101,7 @@ export interface StartDaemonOptions {
   tokenPath?: string;
   /** Idle time without requests before the daemon exits. Default 5 min. */
   idleTtlMs?: number;
-  /** Per-request timeout in ms. Default 30s. */
+  /** Per-request timeout in ms. Default 30s; 0 (or Infinity) disables it. */
   requestTimeoutMs?: number;
   clientName?: string;
   clientVersion?: string;
@@ -156,21 +159,26 @@ export function sendDaemonRequest(
     const sock = net.createConnection(socketPath);
     let buffer = "";
     let settled = false;
-    const timer = setTimeout(() => {
-      settle(() =>
-        reject(
-          new Error(
-            `mcp2cli: daemon: request timed out after ${timeoutMs}ms`,
-          ),
-        ),
-      );
-      sock.destroy();
-    }, timeoutMs);
-    if (typeof timer.unref === "function") timer.unref();
+    // A non-positive/non-finite timeout (0 / Infinity disabled sentinel)
+    // sets no timer: the request waits indefinitely for the daemon.
+    const timer =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+            settle(() =>
+              reject(
+                new Error(
+                  `mcp2cli: daemon: request timed out after ${timeoutMs}ms`,
+                ),
+              ),
+            );
+            sock.destroy();
+          }, timeoutMs)
+        : undefined;
+    if (timer && typeof timer.unref === "function") timer.unref();
     const settle = (fn: () => void): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       fn();
     };
     sock.setEncoding("utf8");
@@ -240,18 +248,26 @@ function stderrTailOf(transport: object): string {
  * JSON-RPC application errors (McpError codes: -32600..-32603 for invalid
  * request / method-not-found / invalid-params, -32000..-32099 server errors)
  * mean the server is alive but rejected this call — keep the session.
- * Transport-level failures (no numeric code, aborted, timeouts, socket/spawn
- * errors) mean the connection is suspect — drop it so the next request
- * reconnects (self-healing).
+ * HTTP-level failures from the SDK transports (StreamableHTTPError carries
+ * the positive HTTP status as `.code`: 401/403/502/503 ...) mean the session
+ * itself is rejected/unreachable at the HTTP layer — evict so the next
+ * request reconnects (and re-resolves auth headers) instead of reusing a
+ * poisoned client. Transport-level failures (no numeric code, aborted,
+ * timeouts, socket/spawn errors) mean the connection is suspect — drop it
+ * so the next request reconnects (self-healing).
  */
 function shouldDropClient(err: unknown): boolean {
   if (err !== null && typeof err === "object") {
-    // A numeric code means the server answered with a structured JSON-RPC
-    // error (McpError: -32768..-32000 incl. -32600..-32603) — the session is
-    // alive, keep it. (String codes like "ECONNREFUSED" skip this branch and
-    // are handled by the message check below.)
     const code = (err as { code?: unknown }).code;
-    if (typeof code === "number" && Number.isInteger(code)) return false;
+    if (typeof code === "number" && Number.isInteger(code)) {
+      // JSON-RPC application errors (-32768..-32000 incl. -32600..-32603):
+      // the server answered, the session is alive — keep it.
+      if (code >= -32768 && code <= -32000) return false;
+      // HTTP status codes (>= 400) from the SDK HTTP transports: drop.
+      if (code >= 400) return true;
+      // Other integer codes (e.g. StreamableHTTPError(-1)) fall through to
+      // the AbortError / message heuristics below.
+    }
     if ((err as { name?: unknown }).name === "AbortError") return true;
   }
   if (
@@ -266,10 +282,14 @@ function shouldDropClient(err: unknown): boolean {
   return true;
 }
 
-/** Parse `MCP2CLI_TIMEOUT_MS` when positive, else `undefined`. */
+/**
+ * Parse `MCP2CLI_TIMEOUT_MS` when non-negative, else `undefined`. 0 is the
+ * disabled sentinel (no timeout) and passes through unchanged, matching
+ * DirectSpawnBackend's env parsing.
+ */
 function timeoutFromEnv(): number | undefined {
   const raw = Number.parseInt(process.env.MCP2CLI_TIMEOUT_MS ?? "", 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+  return Number.isFinite(raw) && raw >= 0 ? raw : undefined;
 }
 
 /** Length-checked comparison to avoid throwing on mismatched sizes. */
@@ -300,12 +320,31 @@ function mergedEnv(serverEnv: Record<string, string>): Record<string, string> {
   return env;
 }
 
-/** AbortSignal that fires after `ms`; call `cancel` to disarm it. */
+/**
+ * Timeout passed to SDK request options. The disabled sentinel (0 /
+ * Infinity) must not reach the SDK: `timeout: 0` would abort every request
+ * immediately and Infinity overflows Node's timer (set to 1ms). Omitting it
+ * lets the SDK apply its own default instead — mirroring
+ * DirectSpawnBackend's `sdkTimeout` treatment. Any positive finite `ms`
+ * passes through unchanged.
+ */
+function toSdkTimeout(ms: number): number | undefined {
+  return ms > 0 && Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * AbortSignal that fires after `ms`; call `cancel` to disarm it. A
+ * non-positive or non-finite `ms` (0 / Infinity disabled sentinel) never
+ * fires and sets no timer.
+ */
 function abortAfter(ms: number): {
   signal: AbortSignal;
   cancel: () => void;
 } {
   const controller = new AbortController();
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { signal: controller.signal, cancel: () => {} };
+  }
   const timer = setTimeout(() => controller.abort(), ms);
   // Don't keep the process alive just for the timeout handle.
   if (typeof timer.unref === "function") timer.unref();
@@ -514,7 +553,10 @@ class DaemonImpl {
       return;
     }
     try {
-      const result = await this.withRequestTimeout(() => this.dispatch(req as DaemonRequest));
+      const result = await this.withRequestTimeout(
+        () => this.dispatch(req as DaemonRequest),
+        this.effectiveTimeout((req as DaemonRequest).timeoutMs),
+      );
       this.respond(sock, id, true, result, undefined);
       if ((req as DaemonRequest).op === "shutdown") {
         // Flush the response before tearing down.
@@ -598,8 +640,14 @@ class DaemonImpl {
     }
   }
 
-  private async withRequestTimeout<T>(task: () => Promise<T>): Promise<T> {
-    const ms = this.requestTimeoutMs;
+  private async withRequestTimeout<T>(
+    task: () => Promise<T>,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const ms = timeoutMs ?? this.requestTimeoutMs;
+    // Disabled sentinel (0 / Infinity): no outer race, the task runs to
+    // completion (inner SDK deadlines are disabled the same way).
+    if (!Number.isFinite(ms) || ms <= 0) return task();
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
@@ -675,7 +723,7 @@ class DaemonImpl {
       try {
         await client.connect(transport, {
           signal,
-          timeout: this.requestTimeoutMs,
+          timeout: toSdkTimeout(this.requestTimeoutMs),
         });
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("mcp2cli: ")) throw err;
@@ -744,7 +792,7 @@ class DaemonImpl {
         connect: (client, transport) =>
           client.connect(transport, {
             signal,
-            timeout: this.requestTimeoutMs,
+            timeout: toSdkTimeout(this.requestTimeoutMs),
           }),
         timeoutMs: this.requestTimeoutMs,
         serverId: server.id,
@@ -803,14 +851,19 @@ class DaemonImpl {
   }
 
   /**
-   * Per-request timeout for SDK operations: an explicit positive `timeoutMs`
-   * on the request overrides the daemon default. Connects always use the
-   * default (session setup is not per-request work).
+   * Per-request timeout for SDK operations: an explicit `timeoutMs` on the
+   * request overrides the daemon default — a positive value as-is, 0 (or
+   * Infinity) as the disabled sentinel (no timeout). Absent/invalid values
+   * fall back to the daemon default. Connects always use the default
+   * (session setup is not per-request work); a daemon default of 0 disables
+   * connect timeouts too (same sentinel handling via {@link abortAfter} /
+   * {@link toSdkTimeout}).
    */
   private effectiveTimeout(timeoutMs?: number): number {
-    return typeof timeoutMs === "number" && timeoutMs > 0
-      ? timeoutMs
-      : this.requestTimeoutMs;
+    if (typeof timeoutMs === "number" && (timeoutMs === 0 || timeoutMs > 0)) {
+      return timeoutMs;
+    }
+    return this.requestTimeoutMs;
   }
 
   private async listTools(server: ServerDef, timeoutMs?: number): Promise<ToolDef[]> {
@@ -825,7 +878,7 @@ class DaemonImpl {
         try {
           page = await client.listTools(cursor ? { cursor } : undefined, {
             signal,
-            timeout: ms,
+            timeout: toSdkTimeout(ms),
           });
         } catch (err) {
           if (shouldDropClient(err)) await this.dropClient(server);
@@ -865,7 +918,7 @@ class DaemonImpl {
         raw = await client.callTool(
           { name: toolName, arguments: args },
           undefined,
-          { signal, timeout: ms },
+          { signal, timeout: toSdkTimeout(ms) },
         );
       } catch (err) {
         if (shouldDropClient(err)) await this.dropClient(server);
@@ -899,7 +952,7 @@ class DaemonImpl {
         try {
           page = await client.listResources(cursor ? { cursor } : undefined, {
             signal,
-            timeout: ms,
+            timeout: toSdkTimeout(ms),
           });
         } catch (err) {
           if (shouldDropClient(err)) await this.dropClient(server);
@@ -937,7 +990,7 @@ class DaemonImpl {
         try {
           page = await client.listResourceTemplates(cursor ? { cursor } : undefined, {
             signal,
-            timeout: ms,
+            timeout: toSdkTimeout(ms),
           });
         } catch (err) {
           if (shouldDropClient(err)) await this.dropClient(server);
@@ -972,7 +1025,7 @@ class DaemonImpl {
       try {
         raw = await client.readResource({ uri }, {
           signal,
-          timeout: ms,
+          timeout: toSdkTimeout(ms),
         });
       } catch (err) {
         if (shouldDropClient(err)) await this.dropClient(server);
@@ -998,7 +1051,7 @@ class DaemonImpl {
         try {
           page = await client.listPrompts(cursor ? { cursor } : undefined, {
             signal,
-            timeout: ms,
+            timeout: toSdkTimeout(ms),
           });
         } catch (err) {
           if (shouldDropClient(err)) await this.dropClient(server);
@@ -1043,7 +1096,7 @@ class DaemonImpl {
       try {
         raw = await client.getPrompt({ name, arguments: toStringArgs(args) }, {
           signal,
-          timeout: ms,
+          timeout: toSdkTimeout(ms),
         });
       } catch (err) {
         if (shouldDropClient(err)) await this.dropClient(server);

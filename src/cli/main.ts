@@ -34,7 +34,7 @@ import {
 } from "./mute.js";
 import { CliError, defaultIo, err, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
-import { runServerLevel, runToolCall } from "./toolcall.js";
+import { fuzzySuggestions, runServerLevel, runToolCall } from "./toolcall.js";
 
 /**
  * CLI entrypoint.
@@ -85,6 +85,20 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     })
     .exitOverride()
     .showHelpAfterError();
+
+  program.addHelpText(
+    "after",
+    `
+Dynamic server commands (per converted server, flags generated from its schema):
+  mcp2cli <server> <tool> [flags]             Call a tool, e.g. mcp2cli gitlab list_merge_requests --project-id 123
+  mcp2cli <server> resources|prompts [...]    List/read resources or prompts
+  mcp2cli <server> --list | --search <query>  Discover a server's tools
+
+On a TTY, bare \`mcp2cli mute\`, \`mcp2cli unmute\`, and \`mcp2cli remove\` open
+interactive pickers; in scripts pass the server id explicitly
+(e.g. \`mcp2cli mute <server>\`, \`mcp2cli remove <server>\`).
+`,
+  );
 
   program
     .command("init")
@@ -303,8 +317,9 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .command("daemon")
     .description("Inspect or control the persistent MCP daemon: status | stop | restart (default: status)")
     .argument("[action]", "status | stop | restart")
-    .action(async (action?: string) => {
-      programExitCode = await runDaemon(ctx, io, action ?? "status");
+    .option("--json", "Emit daemon status as JSON (status action)")
+    .action(async (action: string | undefined, options: { json?: boolean }) => {
+      programExitCode = await runDaemon(ctx, io, action ?? "status", { json: options.json });
     });
 
   program
@@ -417,9 +432,15 @@ export async function main(
         }
       }
     } else if (!RESERVED_AND_BUILTIN.has(first)) {
+      const suggestions = fuzzySuggestions(
+        first,
+        registry.servers.map((server) => server.id),
+      );
+      const suggestionText =
+        suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
       err(
         io,
-        `mcp2cli: unknown server "${first}". Run "mcp2cli list" to see converted servers, or "mcp2cli scan" to discover harness configs.`,
+        `mcp2cli: unknown server "${first}". Run "mcp2cli list" to see converted servers, or "mcp2cli scan" to discover harness configs.${suggestionText}`,
       );
       return 1;
     }

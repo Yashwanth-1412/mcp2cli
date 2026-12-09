@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -108,6 +108,48 @@ describe("remove interactive (bare remove picker)", () => {
     expect(await main(["node", "mcp2cli", "remove"], ctx, io)).toBe(2);
     expect(io.errText()).toContain("remove requires a server id (non-interactive)");
     expect(registryIds(ctx)).toEqual(["alpha", "beta"]);
+  });
+
+  it("removing a muted server unmutes first (harness entry restored, registry entry gone)", async () => {
+    const { ctx } = makeCtx();
+    const cfgDir = join(ctx.home, ".config", "opencode");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "opencode.json");
+    writeFileSync(
+      cfgPath,
+      `${JSON.stringify(
+        {
+          mcp: {
+            fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: true },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    saveRegistry(ctx, {
+      version: 1,
+      servers: [
+        baseServer("fixture", {
+          sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+        }),
+      ],
+    });
+    const readEnabled = (): boolean | undefined =>
+      (JSON.parse(readFileSync(cfgPath, "utf8")) as {
+        mcp: Record<string, { enabled?: boolean }>;
+      }).mcp.fixture?.enabled;
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readEnabled()).toBe(false);
+
+    const ioRemove = memIo();
+    expect(await main(["node", "mcp2cli", "remove", "fixture"], ctx, ioRemove)).toBe(0);
+
+    expect(readEnabled()).toBe(true);
+    expect(registryIds(ctx)).toEqual([]);
+    expect(ioRemove.outText()).toContain('Removed server "fixture"');
   });
 
   it("explicit remove <id> still works non-interactively", async () => {
