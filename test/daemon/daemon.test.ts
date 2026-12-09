@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -284,8 +284,7 @@ describe("DaemonBackend fallback", () => {
   }, TIMEOUT);
 });
 
-describe("daemon restart race", () => {
-  it("old daemon cleanup does not unlink the new daemon socket/token", async () => {
+describe("daemon restart race", () => {  it("old daemon cleanup does not unlink the new daemon socket/token", async () => {
     const ctx = await makeTempCtx();
     const first = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
     handles.push(first);
@@ -328,5 +327,115 @@ describe("daemon restart race", () => {
     );
     expect(res).toMatchObject({ id: "after-race", ok: true });
     await backend.dispose();
+  }, TIMEOUT);
+});
+
+describe("daemon parallel start", () => {
+  it("exactly one of two racing starters wins", async () => {
+    const ctx = await makeTempCtx();
+    const results = await Promise.allSettled([
+      startDaemon({ ctx }),
+      startDaemon({ ctx }),
+    ]);
+    const fulfilled = results.filter(
+      (r): r is PromiseFulfilledResult<DaemonHandle> => r.status === "fulfilled",
+    );
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]?.reason)).toMatch(/already running/);
+    const winner = (fulfilled[0] as PromiseFulfilledResult<DaemonHandle>).value;
+    handles.push(winner);
+    try {
+      // The published token file names the winner, and it answers pong.
+      const tokenFromFile = (await readFile(winner.tokenPath, "utf8")).trim();
+      expect(tokenFromFile).toBe(winner.token);
+      const pong = await sendDaemonRequest(
+        winner.socketPath,
+        { id: "ping-race", token: tokenFromFile, op: "ping" },
+        5000,
+      );
+      expect(pong).toMatchObject({
+        id: "ping-race",
+        ok: true,
+        result: expect.objectContaining({ status: "pong" }),
+      });
+    } finally {
+      await winner.close();
+    }
+  }, TIMEOUT);
+});
+
+describe("daemon client retention on app errors", () => {
+  it("keeps the session after a JSON-RPC app error", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+    try {
+      const server = fixtureServer();
+      expect(await backend.listTools(server)).toHaveLength(10);
+      expect(handle.clientCount()).toBe(1);
+      // Unknown tool: the server answers a JSON-RPC app error — the cached
+      // client must survive it.
+      const err = await backend
+        .callTool(server, "no_such_tool_xyz", {})
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(err).toBeInstanceOf(Error);
+      expect(handle.clientCount()).toBe(1);
+      const result = await backend.callTool(server, "echo_text", { text: "again" });
+      expect(result.isError).toBe(false);
+      expect(parseTextContent(result, 0)).toEqual({ text: "again", upper: "AGAIN" });
+    } finally {
+      await backend.dispose();
+    }
+  }, TIMEOUT);
+});
+
+describe("daemon stderr tail", () => {
+  it("attaches the server stderr tail to connect errors", async () => {
+    const ctx = await makeTempCtx();
+    const handle = await startDaemon({ ctx, requestTimeoutMs: TIMEOUT });
+    handles.push(handle);
+    const backend = new DaemonBackend({
+      ctx,
+      autoStart: false,
+      requestTimeoutMs: TIMEOUT,
+    });
+    try {
+      const crashy: ServerDef = {
+        id: "crashy",
+        name: "crashy",
+        transport: {
+          kind: "stdio",
+          command: "node",
+          args: ["-e", "process.stderr.write('boom-diag-123\\n'); process.exit(1);"],
+          env: {},
+          cwd: process.cwd(),
+        },
+        enabled: true,
+        sourceRefs: [],
+        fingerprint: "crashy-v1",
+      };
+      const err = await backend
+        .listTools(crashy)
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain("boom-diag-123");
+    } finally {
+      await backend.dispose();
+    }
   }, TIMEOUT);
 });
