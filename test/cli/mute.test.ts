@@ -36,6 +36,8 @@ function makeCtx(): { ctx: FsContext; tmp: string } {
     platform: process.platform,
     env: {
       ...process.env,
+      CI: undefined,
+      MCP2CLI_NO_INTERACTIVE: undefined,
       MCP2CLI_CONFIG_DIR: join(tmp, "config"),
       MCP2CLI_CACHE_DIR: join(tmp, "cache"),
     },
@@ -631,6 +633,10 @@ describe("mute/unmute interactive + --json (two ways)", () => {
     expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
     expect(readEnabledFor(cfgPath, "other")).toBe(false);
     expect(io.errText()).toContain("Mute which servers?");
+    expect(io.errText()).toContain("OpenCode (global)");
+    expect(io.errText()).toContain("1) fixture");
+    expect(io.errText()).toContain("2) other");
+    expect(io.outText()).not.toContain("1) fixture");
     expect(io.errText()).toContain("Mute 2 server(s) (fixture, other)?");
     expect(io.errText()).toContain("[y/N]");
     expect(io.outText()).toContain("Muted 2 server(s): fixture, other.");
@@ -643,6 +649,23 @@ describe("mute/unmute interactive + --json (two ways)", () => {
     expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
     expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
     expect(readEnabledFor(cfgPath, "other")).toBe(false);
+  });
+
+  it("TTY bare mute excludes already-muted servers from the picker", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath } = seedTwoOpencodeFixture(ctx);
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
+    expect(readEnabledFor(cfgPath, "other")).toBe(true);
+
+    const io = memIo({ isTTY: true, readLine: lineReader(["all", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
+    // "all" muted only the remaining candidate; fixture was already muted.
+    expect(readEnabledFor(cfgPath, "other")).toBe(false);
+    expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
+    expect(io.errText()).toContain("1) other");
+    expect(io.errText()).not.toMatch(/^\s*\d+\) fixture(?:\s|$)/m);
+    expect(io.errText()).toContain("Mute 1 server(s) (other)?");
   });
 
   it("TTY bare mute re-prompts on an invalid token, then succeeds", async () => {

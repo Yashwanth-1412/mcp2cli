@@ -10,14 +10,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { posix, win32 } from "node:path";
-import { createInterface } from "node:readline";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { joinFor, parseJsonLoose } from "../adapters/common.js";
 import { cacheDir } from "../core/paths.js";
 import { getServer, listServers, loadRegistry } from "../registry/registry.js";
+import { loadSchemaCache } from "../schema/cache.js";
 import { installServerSkill } from "../skills/install.js";
 import type { FsContext, ServerDef } from "../core/types.js";
-import { CliError, err, out, stdinIsTTY, type CliIo } from "./io.js";
+import { CliError, err, out, type CliIo } from "./io.js";
+import { createPrompt, type PickCandidate, type PickGroup } from "./prompt.js";
 
 /**
  * Mute/unmute: disable a server's raw MCP entry in its harness config so
@@ -429,105 +430,45 @@ export async function runMuted(ctx: FsContext, io: CliIo, opts: MuteOptions = {}
 
 // --- interactive picking (human TTY way; agents use explicit args) -----------
 
-async function promptLine(io: CliIo, question: string): Promise<string> {
-  if (io.readLine) {
-    io.stderr(question);
-    return io.readLine();
-  }
-  if (!stdinIsTTY(io)) return "";
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    return await new Promise<string>((resolveAnswer) => {
-      rl.question(question, resolveAnswer);
-    });
-  } finally {
-    rl.close();
-  }
+const HARNESS_DISPLAY_NAMES: Record<string, string> = {
+  "claude-code": "Claude Code",
+  cursor: "Cursor",
+  codex: "Codex",
+  opencode: "OpenCode",
+};
+
+function primaryNonManualRef(server: ServerDef) {
+  return server.sourceRefs.find((ref) => ref.harness !== "manual");
 }
 
-function isYesAnswer(answer: string): boolean {
-  const normalized = answer.trim().toLowerCase();
-  return normalized === "y" || normalized === "yes";
+function pickCandidateFor(ctx: FsContext, server: ServerDef): PickCandidate {
+  const hintParts: string[] = [];
+  const cache = loadSchemaCache(ctx, server.id);
+  if (cache) hintParts.push(`${cache.tools.length} tools`);
+  if (server.transport.kind) hintParts.push(server.transport.kind);
+  return hintParts.length > 0
+    ? { id: server.id, label: server.id, hint: hintParts.join(" · ") }
+    : { id: server.id, label: server.id };
 }
 
-interface PickCandidate {
-  id: string;
-  label: string;
-}
-
-/**
- * Numbered multi-select picker; returns ids in candidate order, or
- * undefined on cancel/EOF. Loops on bad input.
- *
- * Grammar: tokens split on commas/spaces; each token is a 1-indexed
- * number, an inclusive range like `1-3`, the word `all`, or an exact
- * server id. Duplicates are removed and the result preserves candidate
- * order. An invalid token prints an error naming it and re-prompts.
- */
-async function pickServers(
-  io: CliIo,
-  candidates: PickCandidate[],
-  verb: string,
-): Promise<string[] | undefined> {
-  candidates.forEach((candidate, index) => {
-    out(io, `  ${index + 1}) ${candidate.label}`);
-  });
-  for (;;) {
-    const answer = (
-      await promptLine(
-        io,
-        `${verb} which servers? (numbers, ranges like 1-3, names, or all; Enter to cancel): `,
-      )
-    ).trim();
-    if (!answer || ["q", "quit", "cancel"].includes(answer.toLowerCase())) return undefined;
-    const tokens = answer.split(/[\s,]+/).filter(Boolean);
-    if (tokens.length === 0) continue;
-    const selected = new Set<string>();
-    let invalidToken: string | undefined;
-    for (const token of tokens) {
-      if (token.toLowerCase() === "all") {
-        for (const candidate of candidates) selected.add(candidate.id);
-        continue;
-      }
-      if (/^\d+$/.test(token)) {
-        const picked = candidates[Number(token) - 1];
-        if (!picked) {
-          invalidToken = token;
-          break;
-        }
-        selected.add(picked.id);
-        continue;
-      }
-      const range = /^(\d+)-(\d+)$/.exec(token);
-      if (range) {
-        const start = Number(range[1]);
-        const end = Number(range[2]);
-        if (start < 1 || start > end || end > candidates.length) {
-          invalidToken = token;
-          break;
-        }
-        for (let index = start; index <= end; index += 1) {
-          selected.add(candidates[index - 1]!.id);
-        }
-        continue;
-      }
-      const byId = candidates.find((c) => c.id === token);
-      if (byId) {
-        selected.add(byId.id);
-        continue;
-      }
-      invalidToken = token;
-      break;
+/** Group servers by primary non-manual sourceRef (harness + scope), preserving order. */
+function groupServersForPick(ctx: FsContext, servers: ServerDef[]): PickGroup[] {
+  const groups: PickGroup[] = [];
+  const byTitle = new Map<string, PickGroup>();
+  for (const server of servers) {
+    const ref = primaryNonManualRef(server);
+    const title = ref
+      ? `${HARNESS_DISPLAY_NAMES[ref.harness] ?? ref.harness} (${ref.scope})`
+      : "Unknown";
+    let group = byTitle.get(title);
+    if (!group) {
+      group = { title, candidates: [] };
+      byTitle.set(title, group);
+      groups.push(group);
     }
-    if (invalidToken !== undefined) {
-      err(
-        io,
-        `  invalid token ${JSON.stringify(invalidToken)} — no server matching it; try numbers, ranges like 1-3, names, or all.`,
-      );
-      continue;
-    }
-    return candidates.filter((c) => selected.has(c.id)).map((c) => c.id);
+    group.candidates.push(pickCandidateFor(ctx, server));
   }
+  return groups;
 }
 
 /**
@@ -581,21 +522,23 @@ export async function runMuteInteractive(
     out(io, `No converted servers yet. Run "mcp2cli init" first.`);
     return 0;
   }
-  out(io, "Converted servers:");
-  const candidates = servers.map((s) => ({
-    id: s.id,
-    label: `${s.id}${loadManifest(ctx, s.id) ? "  [muted]" : ""}`,
-  }));
-  const ids = await pickServers(io, candidates, "Mute");
-  if (!ids) {
+  const candidates = servers.filter(
+    (s) => !loadManifest(ctx, s.id) && primaryNonManualRef(s) !== undefined,
+  );
+  if (candidates.length === 0) {
+    out(io, "No unmuted harness-backed servers to mute.");
+    return 0;
+  }
+  const prompt = createPrompt(io);
+  const ids = await prompt.pickGrouped(groupServersForPick(ctx, candidates), "Mute which servers");
+  if (ids.length === 0) {
     out(io, "Cancelled — nothing muted.");
     return 0;
   }
-  const confirm = await promptLine(
-    io,
-    `Mute ${ids.length} server(s) (${ids.join(", ")})? This disables their raw MCP entries in harness config(s) (reversible). [y/N] `,
+  const confirmed = await prompt.askYesNo(
+    `Mute ${ids.length} server(s) (${ids.join(", ")})? This disables their raw MCP entries in harness config(s) (reversible).`,
   );
-  if (!isYesAnswer(confirm)) {
+  if (!confirmed) {
     out(io, "Cancelled — nothing muted.");
     return 0;
   }
@@ -613,18 +556,16 @@ export async function runUnmuteInteractive(
     out(io, "No muted servers. Mute one with: mcp2cli mute <server>");
     return 0;
   }
-  out(io, "Muted servers:");
-  const candidates = servers.map((s) => ({ id: s.id, label: s.id }));
-  const ids = await pickServers(io, candidates, "Unmute");
-  if (!ids) {
+  const prompt = createPrompt(io);
+  const ids = await prompt.pickGrouped(groupServersForPick(ctx, servers), "Unmute which servers");
+  if (ids.length === 0) {
     out(io, "Cancelled — nothing unmuted.");
     return 0;
   }
-  const confirm = await promptLine(
-    io,
-    `Unmute ${ids.length} server(s) (${ids.join(", ")})? Their raw MCP entries are restored in harness config(s). [y/N] `,
+  const confirmed = await prompt.askYesNo(
+    `Unmute ${ids.length} server(s) (${ids.join(", ")})? Their raw MCP entries are restored in harness config(s).`,
   );
-  if (!isYesAnswer(confirm)) {
+  if (!confirmed) {
     out(io, "Cancelled — nothing unmuted.");
     return 0;
   }

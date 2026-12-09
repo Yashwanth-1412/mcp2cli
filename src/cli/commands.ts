@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { delimiter, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { backendKind, createBackend } from "./backend.js";
 import { DaemonBackend } from "../client/daemonBackend.js";
 import { daemonSocketPath, daemonTokenPath, sendDaemonRequest } from "../daemon/server.js";
@@ -45,8 +44,10 @@ import {
   storedStatus,
 } from "../auth/oauth.js";
 import type { StoredLoginStatus } from "../auth/oauth.js";
-import { CliError, err, out, stdinIsTTY } from "./io.js";
+import { CliError, err, out } from "./io.js";
 import type { CliIo } from "./io.js";
+import { createPrompt, isInteractive } from "./prompt.js";
+import type { PickCandidate, PickGroup } from "./prompt.js";
 import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
 import { skillInstallName, skillLinkStatus } from "../skills/install.js";
 import { loadManifest, runMute, runSlash, runUnmute } from "./mute.js";
@@ -123,6 +124,57 @@ export function printDiscovered(io: CliIo, discovered: DiscoveredWithFile[]): vo
   );
 }
 
+// --- picker candidate grouping (shared by remove / alias / init-mute) -------
+
+const HARNESS_DISPLAY: Record<string, string> = {
+  "claude-code": "Claude Code",
+  cursor: "Cursor",
+  codex: "Codex",
+  opencode: "OpenCode",
+  manual: "Manual",
+};
+
+/** Picker hint for one converted server: cached tool count plus muted state. */
+function serverPickHint(ctx: FsContext, server: ServerDef): string | undefined {
+  const parts: string[] = [];
+  const cache = loadSchemaCache(ctx, server.id);
+  if (cache && cache.tools.length > 0) parts.push(`${cache.tools.length} tools`);
+  if (loadManifest(ctx, server.id)) parts.push("muted");
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+/**
+ * Group converted servers by primary sourceRef harness+scope for pickers:
+ * the first non-manual ref wins (else harness "manual", scope "global").
+ * Group order and within-group order follow first appearance / list order.
+ */
+function groupedServerCandidates(ctx: FsContext, servers: ServerDef[]): PickGroup[] {
+  const groups: PickGroup[] = [];
+  const byKey = new Map<string, PickGroup>();
+  for (const server of servers) {
+    const nonManual = server.sourceRefs.find((ref) => ref.harness !== "manual");
+    const harness = nonManual?.harness ?? server.sourceRefs[0]?.harness ?? "manual";
+    const scope = nonManual?.scope ?? "global";
+    const key = `${harness}\0${scope}`;
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        title: `${HARNESS_DISPLAY[harness] ?? harness} (${scope})`,
+        candidates: [],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    const hint = serverPickHint(ctx, server);
+    group.candidates.push({
+      id: server.id,
+      label: server.id,
+      ...(hint !== undefined ? { hint } : {}),
+    });
+  }
+  return groups;
+}
+
 // --- scan -------------------------------------------------------------------
 
 export interface ScanOptions {
@@ -174,24 +226,6 @@ export interface InitOptions {
   slash?: boolean;
 }
 
-async function askYesNo(io: CliIo, question: string): Promise<boolean> {
-  if (io.stdinText !== undefined) {
-    const answer = io.stdinText.split(/\r?\n/, 1)[0]?.trim().toLowerCase();
-    return answer === "y" || answer === "yes";
-  }
-  if (!stdinIsTTY(io)) return false;
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    const answer = await new Promise<string>((resolveAnswer) => {
-      rl.question(`${question} [y/N] `, resolveAnswer);
-    });
-    const normalized = answer.trim().toLowerCase();
-    return normalized === "y" || normalized === "yes";
-  } finally {
-    rl.close();
-  }
-}
-
 /**
  * Persist one converted server: registry upsert, schema cache, and generated
  * skills (canonical store plus the `<cwd>/.agents` copy). Shared by `init`
@@ -225,6 +259,9 @@ export async function runInit(
   io: CliIo,
   opts: InitOptions = {},
 ): Promise<number> {
+  // One Prompt for the whole run so the stdinText cursor is shared across
+  // the project-probe picker and the mute picker below.
+  const prompt = createPrompt(io);
   const discovered = discoverServers(ctx, io);
   printDiscovered(io, discovered);
   if (discovered.length === 0) return 1;
@@ -240,24 +277,31 @@ export async function runInit(
   );
   let skipped: DiscoveredWithFile[] = [...disabledSkipped];
   if (projectStdio.length > 0 && !opts.yes) {
-    const proceed = stdinIsTTY(io)
-      ? await askYesNo(
-          io,
-          `Probe ${projectStdio.length} project-scope stdio server${projectStdio.length === 1 ? "" : "s"}? Processes will be spawned`,
-        )
-      : false;
-    if (!proceed) {
+    if (isInteractive(io, ctx, { yes: opts.yes })) {
+      const pickedNames = new Set(
+        await prompt.pick(
+          projectStdio.map((server) => ({
+            id: server.name,
+            label: server.name,
+            hint: server.displaySummary,
+          })),
+          "Probe which project-scope servers",
+        ),
+      );
+      const unpicked = projectStdio.filter((server) => !pickedNames.has(server.name));
+      if (unpicked.length > 0) {
+        skipped = [...disabledSkipped, ...unpicked];
+        eligible = eligible.filter((server) => !unpicked.includes(server));
+        out(io, `Skipping ${unpicked.length} project-scope stdio server(s) (declined).`);
+      }
+    } else {
       skipped = [...disabledSkipped, ...projectStdio];
       eligible = eligible.filter((server) => !projectStdio.includes(server));
-      if (!stdinIsTTY(io)) {
-        out(
-          io,
-          `Skipping ${projectStdio.length} project-scope stdio server${projectStdio.length === 1 ? "" : "s"} ` +
-            `(non-TTY, no --yes; re-run with --yes to include them).`,
-        );
-      } else {
-        out(io, `Skipping ${projectStdio.length} project-scope stdio server(s) (declined).`);
-      }
+      out(
+        io,
+        `Skipping ${projectStdio.length} project-scope stdio server${projectStdio.length === 1 ? "" : "s"} ` +
+          `(non-TTY, no --yes; re-run with --yes to include them).`,
+      );
     }
   }
 
@@ -403,8 +447,8 @@ export async function runInit(
     if (opts.slash !== false) {
       await runSlash(ctx, io, "install");
     }
-    const muteAll = async (): Promise<void> => {
-      for (const server of merged) {
+    const muteServers = async (servers: ServerDef[]): Promise<void> => {
+      for (const server of servers) {
         try {
           await runMute(ctx, io, server.id);
         } catch (error) {
@@ -413,15 +457,17 @@ export async function runInit(
       }
     };
     if (opts.mute) {
-      await muteAll();
-    } else if (stdinIsTTY(io) && !opts.yes) {
-      const proceed = await askYesNo(
-        io,
-        `Also mute raw MCP for the ${merged.length} converted server(s) now? ` +
-          `This disables their entries in your harness config(s) (reversible with "mcp2cli unmute <server>")`,
+      await muteServers(merged);
+    } else if (isInteractive(io, ctx, { yes: opts.yes })) {
+      const picked = new Set(
+        await prompt.pickGrouped(
+          groupedServerCandidates(ctx, merged),
+          "Mute which converted servers",
+        ),
       );
-      if (proceed) {
-        await muteAll();
+      const subset = merged.filter((server) => picked.has(server.id));
+      if (subset.length > 0) {
+        await muteServers(subset);
       } else {
         out(io, `Tip: mute anytime with "mcp2cli mute <server>" (or /mcp2cli-mute inside your harness).`);
       }
@@ -1206,6 +1252,7 @@ export interface StatsOptions {
   server?: string;
   json?: boolean;
   reset?: boolean;
+  yes?: boolean;
 }
 
 export async function runStats(
@@ -1215,6 +1262,15 @@ export async function runStats(
 ): Promise<number> {
   const file = statsPath(ctx);
   if (opts.reset) {
+    if (!opts.yes && isInteractive(io, ctx)) {
+      const confirmed = await createPrompt(io).askYesNo(
+        "Delete all usage stats? This cannot be undone.",
+      );
+      if (!confirmed) {
+        out(io, "Cancelled — usage stats kept.");
+        return 0;
+      }
+    }
     await resetStats(file);
     out(io, "Stats cleared.");
     return 0;
@@ -1328,90 +1384,12 @@ export async function runRemove(
 // --- remove interactive -----------------------------------------------------
 
 /**
- * Line reader for the interactive remove picker: `io.readLine` when present
- * (question written to stderr first), else queued `io.stdinText` lines, else
- * one TTY readline question (mirrors `askYesNo`). With no TTY and no line
- * source it resolves "" so callers cancel safely instead of blocking.
- */
-function makeRemoveLineReader(
-  io: CliIo,
-): (question: string) => Promise<string> {
-  let stdinLines: string[] | null = null;
-  let stdinIndex = 0;
-  return async (question: string): Promise<string> => {
-    if (io.readLine) {
-      io.stderr(question);
-      try {
-        return await io.readLine();
-      } catch {
-        return "";
-      }
-    }
-    if (io.stdinText !== undefined) {
-      if (stdinLines === null) stdinLines = io.stdinText.split(/\r?\n/);
-      const line = stdinLines[stdinIndex] ?? "";
-      stdinIndex += 1;
-      return line;
-    }
-    if (!stdinIsTTY(io)) return "";
-    const rl = createInterface({ input: process.stdin, output: process.stderr });
-    try {
-      return await new Promise<string>((resolveAnswer) => {
-        rl.question(question, resolveAnswer);
-      });
-    } finally {
-      rl.close();
-    }
-  };
-}
-
-/**
- * Parse a multi-select answer: tokens split on commas/spaces, each a number,
- * a range `a-b`, `all`, or an exact server id. Returns the de-duplicated ids
- * in candidate (listed) order, or the offending token when invalid.
- */
-function parseRemoveSelection(
-  answer: string,
-  servers: ServerDef[],
-): { ids: string[] } | { invalidToken: string } {
-  const tokens = answer.trim().split(/[\s,]+/).filter(Boolean);
-  const picked = new Set<number>();
-  for (const token of tokens) {
-    if (token.toLowerCase() === "all") {
-      servers.forEach((_server, index) => picked.add(index));
-      continue;
-    }
-    if (/^\d+$/.test(token)) {
-      const index = Number(token) - 1;
-      if (index < 0 || index >= servers.length) return { invalidToken: token };
-      picked.add(index);
-      continue;
-    }
-    const range = /^(\d+)-(\d+)$/.exec(token);
-    if (range) {
-      const start = Number(range[1]) - 1;
-      const end = Number(range[2]) - 1;
-      if (start < 0 || end >= servers.length || start > end) {
-        return { invalidToken: token };
-      }
-      for (let index = start; index <= end; index += 1) picked.add(index);
-      continue;
-    }
-    const byId = servers.findIndex((server) => server.id === token);
-    if (byId >= 0) {
-      picked.add(byId);
-      continue;
-    }
-    return { invalidToken: token };
-  }
-  return { ids: servers.filter((_server, index) => picked.has(index)).map((s) => s.id) };
-}
-
-/**
- * `mcp2cli remove` with no server on a TTY: numbered multi-select picker
- * (numbers, ranges, `all`, or exact ids), then a mandatory confirmation
- * before anything is deleted. Cancelling (empty/q/quit/cancel/EOF, or a
- * declined confirm) leaves the registry untouched and returns 0.
+ * `mcp2cli remove` with no server on a TTY: grouped numbered multi-select
+ * picker (numbers, ranges, `all`, or exact ids), then a mandatory
+ * confirmation before anything is deleted. Cancelling (empty, q, quit,
+ * cancel, or EOF, or a declined confirm) leaves the registry untouched
+ * and returns 0.
+ * Picker display goes to stderr via the shared Prompt infrastructure.
  */
 export async function runRemoveInteractive(ctx: FsContext, io: CliIo): Promise<number> {
   const servers = listServers(loadRegistry(ctx));
@@ -1419,45 +1397,18 @@ export async function runRemoveInteractive(ctx: FsContext, io: CliIo): Promise<n
     out(io, 'No converted servers yet. Run "mcp2cli init" first.');
     return 0;
   }
-  out(io, "Converted servers:");
-  servers.forEach((server, index) => {
-    out(io, `  ${index + 1}) ${server.id}`);
-  });
 
-  const readLine = makeRemoveLineReader(io);
-  let selected: string[] | undefined;
-  for (;;) {
-    const answer = (
-      await readLine(
-        'Remove which server(s)? (numbers, ranges like 1-3, "all", or server names; comma/space separated, Enter to cancel): ',
-      )
-    ).trim();
-    if (!answer || ["q", "quit", "cancel"].includes(answer.toLowerCase())) {
-      out(io, "Cancelled — nothing removed.");
-      return 0;
-    }
-    const parsed = parseRemoveSelection(answer, servers);
-    if ("invalidToken" in parsed) {
-      err(
-        io,
-        `  invalid selection ${JSON.stringify(parsed.invalidToken)} — try numbers, ranges (e.g. 1-3), "all", or a server name above.`,
-      );
-      continue;
-    }
-    if (parsed.ids.length === 0) {
-      out(io, "Cancelled — nothing removed.");
-      return 0;
-    }
-    selected = parsed.ids;
-    break;
+  const prompt = createPrompt(io);
+  const ids = await prompt.pickGrouped(groupedServerCandidates(ctx, servers), "Remove");
+  if (ids.length === 0) {
+    out(io, "Cancelled — nothing removed.");
+    return 0;
   }
 
-  const ids = selected!;
-  const confirm = await readLine(
-    `Remove ${ids.length} server(s) (${ids.join(", ")})? This deletes registry entries, schema cache and generated skills (harness configs untouched). [y/N] `,
+  const confirmed = await prompt.askYesNo(
+    `Remove ${ids.length} server(s) (${ids.join(", ")})? This deletes registry entries, schema cache and generated skills (harness configs untouched).`,
   );
-  const normalized = confirm.trim().toLowerCase();
-  if (normalized !== "y" && normalized !== "yes") {
+  if (!confirmed) {
     out(io, "Cancelled — nothing removed.");
     return 0;
   }
@@ -2149,4 +2100,136 @@ export async function runLogout(
       : `No stored credentials for "${serverId}".`,
   );
   return 0;
+}
+
+// --- login / logout / alias interactive -------------------------------------
+
+/**
+ * Stored-credential presence for one HTTP server URL: a persisted token set
+ * exists (`McpOAuthProvider.loadTokens()` reads `tokens.json` locally; no
+ * network). Expired tokens still count as stored credentials.
+ */
+async function hasStoredCredentials(ctx: FsContext, serverUrl: string): Promise<boolean> {
+  try {
+    const provider = new McpOAuthProvider({ ctx, serverUrl, allowInteractive: false });
+    const tokens = await provider.loadTokens();
+    return tokens?.access_token !== undefined && tokens.access_token !== "";
+  } catch {
+    return false;
+  }
+}
+
+/** Picker hint from stored state: `storedStatus` (local reads only) + token presence. */
+async function credentialHint(ctx: FsContext, server: ServerDef): Promise<string> {
+  if (server.transport.kind !== "http") return "";
+  const url = server.transport.url;
+  const status = await storedStatus(ctx, url);
+  if (status.loggedIn) return "logged in";
+  if (await hasStoredCredentials(ctx, url)) return "stored login expired";
+  return "not logged in";
+}
+
+/** `mcp2cli login` with no server on a TTY: pick remote (HTTP) servers, then log in to each. */
+export async function runLoginInteractive(ctx: FsContext, io: CliIo): Promise<number> {
+  const servers = listServers(loadRegistry(ctx)).filter(
+    (server) => server.transport.kind === "http",
+  );
+  if (servers.length === 0) {
+    out(
+      io,
+      'No remote (HTTP) servers found. Add one with "mcp2cli add <name> --url <url>" or run "mcp2cli init" first.',
+    );
+    return 0;
+  }
+  const candidates: PickCandidate[] = [];
+  for (const server of servers) {
+    candidates.push({
+      id: server.id,
+      label: server.id,
+      hint: await credentialHint(ctx, server),
+    });
+  }
+  const prompt = createPrompt(io);
+  const picked = await prompt.pickGrouped(
+    [{ title: "Remote (HTTP) servers", candidates }],
+    "Log in to",
+  );
+  if (picked.length === 0) {
+    out(io, "Cancelled — nothing logged in.");
+    return 0;
+  }
+  let failed = false;
+  for (const id of picked) {
+    try {
+      const code = await runLogin(ctx, io, id);
+      if (code !== 0) failed = true;
+    } catch (error) {
+      failed = true;
+      err(io, `  login ${id} failed: ${shortError(error)}`);
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+/** `mcp2cli logout` with no server on a TTY: pick logged-in remote servers, confirm, then log out. */
+export async function runLogoutInteractive(ctx: FsContext, io: CliIo): Promise<number> {
+  const withCredentials: ServerDef[] = [];
+  for (const server of listServers(loadRegistry(ctx))) {
+    if (server.transport.kind !== "http") continue;
+    if (await hasStoredCredentials(ctx, server.transport.url)) withCredentials.push(server);
+  }
+  if (withCredentials.length === 0) {
+    out(io, "No logged-in remote servers.");
+    return 0;
+  }
+  const candidates: PickCandidate[] = [];
+  for (const server of withCredentials) {
+    candidates.push({
+      id: server.id,
+      label: server.id,
+      hint: await credentialHint(ctx, server),
+    });
+  }
+  const prompt = createPrompt(io);
+  const picked = await prompt.pickGrouped(
+    [{ title: "Remote (HTTP) servers", candidates }],
+    "Log out from",
+  );
+  if (picked.length === 0) {
+    out(io, "Cancelled — nothing logged out.");
+    return 0;
+  }
+  const confirmed = await prompt.askYesNo(
+    `Log out ${picked.length} server(s) (${picked.join(", ")})? Stored credentials will be deleted.`,
+  );
+  if (!confirmed) {
+    out(io, "Cancelled — nothing logged out.");
+    return 0;
+  }
+  let failed = false;
+  for (const id of picked) {
+    try {
+      const code = await runLogout(ctx, io, id);
+      if (code !== 0) failed = true;
+    } catch (error) {
+      failed = true;
+      err(io, `  logout ${id} failed: ${shortError(error)}`);
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+/** `mcp2cli alias` with no server on a TTY: pick a server, then ask for the alias name. */
+export async function runAliasInteractive(ctx: FsContext, io: CliIo): Promise<number> {
+  const servers = listServers(loadRegistry(ctx));
+  const prompt = createPrompt(io);
+  const picked = await prompt.pickGrouped(groupedServerCandidates(ctx, servers), "Alias");
+  if (picked.length === 0) {
+    out(io, "Cancelled — no alias created.");
+    return 0;
+  }
+  const id = picked[0]!;
+  const answer = (await prompt.ask(`Alias name [${id}]: `)).trim();
+  const alias = answer || undefined;
+  return runAlias(ctx, io, id, alias);
 }

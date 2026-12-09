@@ -20,6 +20,11 @@ function makeCtx(): { ctx: FsContext; tmp: string } {
     platform: process.platform,
     env: {
       ...process.env,
+      // Interactive gates read ctx.env: scrub CI-runner values so the
+      // picker stays enabled under CI (see prompt.test.ts gate matrix).
+      CI: undefined,
+      MCP2CLI_NO_INTERACTIVE: undefined,
+      TERM: "xterm-256color",
       MCP2CLI_CONFIG_DIR: join(tmp, "config"),
       MCP2CLI_CACHE_DIR: join(tmp, "cache"),
     },

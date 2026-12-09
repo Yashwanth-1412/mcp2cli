@@ -40,7 +40,7 @@ function makeDefaultReadLine(io: CliIo): () => Promise<string> {
   let pipedLines: string[] | null = null;
   let pipedIndex = 0;
   return async (): Promise<string> => {
-    if (!process.stdin.isTTY) {
+    if (!stdinIsTTY(io)) {
       if (pipedLines === null) {
         const text = await readStdinText(io);
         pipedLines = text.split(/\r?\n/);
@@ -85,6 +85,11 @@ export function stdoutIsTTY(io: CliIo): boolean {
 /** Effective stdin-TTY flag (injected override wins over the real one). */
 export function stdinIsTTY(io: CliIo): boolean {
   return io.isTTY ?? process.stdin.isTTY ?? false;
+}
+
+/** Effective stderr-TTY flag (injected override wins over the real one). */
+export function stderrIsTTY(io: CliIo): boolean {
+  return io.isTTY ?? process.stderr.isTTY ?? false;
 }
 
 /** Read all of stdin as text (injected `stdinText` wins, for tests). */

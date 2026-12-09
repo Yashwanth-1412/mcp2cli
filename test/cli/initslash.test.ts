@@ -34,6 +34,11 @@ function makeCtx(): { ctx: FsContext; tmp: string; cfgPath: string } {
     platform: process.platform,
     env: {
       ...process.env,
+      // Interactive gates read ctx.env: scrub CI-runner values so the TTY
+      // mute picker stays enabled under CI.
+      CI: undefined,
+      MCP2CLI_NO_INTERACTIVE: undefined,
+      TERM: "xterm-256color",
       MCP2CLI_CONFIG_DIR: join(tmp, "config"),
       MCP2CLI_CACHE_DIR: join(tmp, "cache"),
     },
@@ -106,7 +111,7 @@ describe("init slash/mute integration", () => {
     "TTY init prompts to mute (default via injected answer); --yes never implies mute",
     async () => {
       const yesCtx = makeCtx();
-      const ioYes = memIo({ isTTY: true, stdinText: "y\n" });
+      const ioYes = memIo({ isTTY: true, stdinText: "1\n" });
       expect(await main(["node", "mcp2cli", "init"], yesCtx.ctx, ioYes)).toBe(0);
       expect(configHasFixture(yesCtx.cfgPath)).toBe(false);
 

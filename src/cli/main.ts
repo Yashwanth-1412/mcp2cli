@@ -10,13 +10,16 @@ import {
   TOP_COMMANDS,
   runAdd,
   runAlias,
+  runAliasInteractive,
   runDaemon,
   runDefaults,
   runDoctor,
   runInit,
   runList,
   runLogin,
+  runLoginInteractive,
   runLogout,
+  runLogoutInteractive,
   runRemove,
   runRemoveInteractive,
   runScan,
@@ -32,8 +35,9 @@ import {
   runUnmute,
   runUnmuteInteractive,
 } from "./mute.js";
-import { CliError, defaultIo, err, stdinIsTTY } from "./io.js";
+import { CliError, defaultIo, err } from "./io.js";
 import type { CliIo } from "./io.js";
+import { isInteractive } from "./prompt.js";
 import { fuzzySuggestions, runServerLevel, runToolCall } from "./toolcall.js";
 
 /**
@@ -94,8 +98,9 @@ Dynamic server commands (per converted server, flags generated from its schema):
   mcp2cli <server> resources|prompts [...]    List/read resources or prompts
   mcp2cli <server> --list | --search <query>  Discover a server's tools
 
-On a TTY, bare \`mcp2cli mute\`, \`mcp2cli unmute\`, and \`mcp2cli remove\` open
-interactive pickers; in scripts pass the server id explicitly
+On a TTY, bare \`mcp2cli mute\`, \`mcp2cli unmute\`, \`mcp2cli remove\`,
+\`mcp2cli login\`, \`mcp2cli logout\`, and \`mcp2cli alias\` open interactive
+pickers; in scripts pass the server id explicitly
 (e.g. \`mcp2cli mute <server>\`, \`mcp2cli remove <server>\`).
 `,
   );
@@ -162,7 +167,8 @@ interactive pickers; in scripts pass the server id explicitly
     .option("--server <id>", "Only show stats for one server")
     .option("--json", "Emit aggregated stats as JSON")
     .option("--reset", "Delete all recorded stats")
-    .action(async (options: { server?: string; json?: boolean; reset?: boolean }) => {
+    .option("--yes", "Skip confirmations (e.g. stats --reset)")
+    .action(async (options: { server?: string; json?: boolean; reset?: boolean; yes?: boolean }) => {
       programExitCode = await runStats(ctx, io, options);
     });
 
@@ -173,7 +179,7 @@ interactive pickers; in scripts pass the server id explicitly
     .action(async (server: string | undefined) => {
       if (server) {
         programExitCode = await runRemove(ctx, io, server);
-      } else if (stdinIsTTY(io)) {
+      } else if (isInteractive(io, ctx)) {
         programExitCode = await runRemoveInteractive(ctx, io);
       } else {
         throw new CliError(
@@ -199,10 +205,19 @@ interactive pickers; in scripts pass the server id explicitly
   program
     .command("alias")
     .description("Create a short per-server wrapper shim, e.g. `gitlab <tool>`")
-    .argument("<server>", "Server id")
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
     .argument("[shortName]", "Short name (defaults to <server>)")
-    .action(async (server: string, shortName?: string) => {
-      programExitCode = await runAlias(ctx, io, server, shortName);
+    .action(async (server: string | undefined, shortName?: string) => {
+      if (server) {
+        programExitCode = await runAlias(ctx, io, server, shortName);
+      } else if (isInteractive(io, ctx)) {
+        programExitCode = await runAliasInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'alias requires a server id (non-interactive). Usage: mcp2cli alias <server> [shortName] — run "mcp2cli list" to see converted servers.',
+          2,
+        );
+      }
     });
 
   program
@@ -211,22 +226,40 @@ interactive pickers; in scripts pass the server id explicitly
       "Log in to a remote HTTP server with OAuth (explicit opt-in; " +
         "prints stored status with --status without touching the network)",
     )
-    .argument("<server>", "Server id")
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
     .option("--manual", "Headless mode: print the authorize URL and paste back the redirect URL")
     .option("--status", "Show stored login status only (no network, no login)")
-    .action(async (server: string, options: { manual?: boolean; status?: boolean }) => {
-      programExitCode = await runLogin(ctx, io, server, {
-        ...(options.manual !== undefined ? { manual: options.manual } : {}),
-        ...(options.status !== undefined ? { status: options.status } : {}),
-      });
+    .action(async (server: string | undefined, options: { manual?: boolean; status?: boolean }) => {
+      if (server) {
+        programExitCode = await runLogin(ctx, io, server, {
+          ...(options.manual !== undefined ? { manual: options.manual } : {}),
+          ...(options.status !== undefined ? { status: options.status } : {}),
+        });
+      } else if (isInteractive(io, ctx)) {
+        programExitCode = await runLoginInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'login requires a server id (non-interactive). Usage: mcp2cli login <server> — run "mcp2cli list" to see converted servers.',
+          2,
+        );
+      }
     });
 
   program
     .command("logout")
     .description("Delete stored OAuth credentials for a server")
-    .argument("<server>", "Server id")
-    .action(async (server: string) => {
-      programExitCode = await runLogout(ctx, io, server);
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
+    .action(async (server: string | undefined) => {
+      if (server) {
+        programExitCode = await runLogout(ctx, io, server);
+      } else if (isInteractive(io, ctx)) {
+        programExitCode = await runLogoutInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'logout requires a server id (non-interactive). Usage: mcp2cli logout <server> — run "mcp2cli list" to see converted servers.',
+          2,
+        );
+      }
     });
 
   program
@@ -332,7 +365,7 @@ interactive pickers; in scripts pass the server id explicitly
         programExitCode = await runMute(ctx, io, server, { json: options.json });
       } else if (options.json) {
         throw new CliError("mute --json requires a server id. Usage: mcp2cli mute <server> --json", 2);
-      } else if (stdinIsTTY(io)) {
+      } else if (isInteractive(io, ctx, { json: options.json })) {
         programExitCode = await runMuteInteractive(ctx, io);
       } else {
         throw new CliError(
@@ -352,7 +385,7 @@ interactive pickers; in scripts pass the server id explicitly
         programExitCode = await runUnmute(ctx, io, server, { json: options.json });
       } else if (options.json) {
         throw new CliError("unmute --json requires a server id. Usage: mcp2cli unmute <server> --json", 2);
-      } else if (stdinIsTTY(io)) {
+      } else if (isInteractive(io, ctx, { json: options.json })) {
         programExitCode = await runUnmuteInteractive(ctx, io);
       } else {
         throw new CliError(

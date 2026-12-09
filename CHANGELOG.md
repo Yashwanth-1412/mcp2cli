@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `init` installs these by default (`--no-slash` opts out) and — on a TTY —
   prompts whether to also mute converted servers (default No); `--mute`
   mutes non-interactively, and `--yes` never implies mute.
+- Unified interactive layer (`src/cli/prompt.ts`): one TTY gate
+  (`--json`/`--yes`/`CI`/`MCP2CLI_NO_INTERACTIVE`/`TERM=dumb` opt-outs),
+  stderr-only prompt chrome, and grouped multi-select pickers with hints
+  (by harness + scope, tool counts). Bare TTY pickers now also cover
+  `login`/`logout`/`alias`; `stats --reset` confirms on a TTY
+  (`--yes` skips); `init` multi-selects which project servers to probe
+  and which converted servers to mute. Explicit ids and
+  `<server> <tool>` calls never prompt.
 - Fuzzy "Did you mean" suggestions for mistyped server/tool names,
   `daemon status --json`, a `doctor` env inventory (`MCP2CLI_*` set/unset,
   names only), `--timeout 0` to disable timeouts, and a
