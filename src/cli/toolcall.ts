@@ -509,10 +509,9 @@ export async function runToolCall(
   }
   const parsed = parseToolArgs(rawArgs, tool, { stdinText });
 
-  // --timeout overrides the per-call timeout for both backends: the daemon
-  // backend reads it from the propagated ctx env per request, and the
-  // direct backend resolves it from process env at construction (bridged
-  // below). Server env expansion still uses the original ctx.
+  // --timeout overrides the per-call timeout for both backends via the
+  // ctx env (createBackend resolves MCP2CLI_TIMEOUT_MS explicitly).
+  // Server env expansion still uses the original ctx.
   const callCtx: FsContext =
     parsed.output.timeoutMs !== undefined
       ? { ...ctx, env: { ...ctx.env, MCP2CLI_TIMEOUT_MS: String(parsed.output.timeoutMs) } }
@@ -539,20 +538,11 @@ export async function runToolCall(
     }
   }
 
-  // Bridge --timeout into the process env for backends constructed here:
-  // DirectSpawnBackend resolves its default timeout from
-  // MCP2CLI_TIMEOUT_MS at construction (the daemon backend reads the
-  // propagated ctx env per request). Restored in the finally below.
-  const prevTimeoutEnv = process.env.MCP2CLI_TIMEOUT_MS;
-  if (parsed.output.timeoutMs !== undefined) {
-    process.env.MCP2CLI_TIMEOUT_MS = String(parsed.output.timeoutMs);
-  }
   const backend = createBackend(callCtx, server);
   const kind = backendKind(callCtx, server);
   const expanded = expandedResolvedServer(ctx, server);
 
-  try {
-    await resolveSelectedValues(backend, expanded, server, tool, parsed.values);
+  await resolveSelectedValues(backend, expanded, server, tool, parsed.values);
 
   const validation = validateArgs(tool, parsed.values);
   if (!validation.ok) {
@@ -643,12 +633,6 @@ export async function runToolCall(
   }
   io.stdout(`${text}\n`);
   return 0;
-  } finally {
-    if (parsed.output.timeoutMs !== undefined) {
-      if (prevTimeoutEnv === undefined) delete process.env.MCP2CLI_TIMEOUT_MS;
-      else process.env.MCP2CLI_TIMEOUT_MS = prevTimeoutEnv;
-    }
-  }
 }
 
 /**

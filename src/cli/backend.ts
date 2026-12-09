@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createOAuthHeaderResolver } from "../auth/oauth.js";
 import { DaemonBackend } from "../client/daemonBackend.js";
-import { DirectSpawnBackend } from "../client/directSpawn.js";
+import { DirectSpawnBackend, resolveTimeoutMs } from "../client/directSpawn.js";
 import type { ExecutionBackend, FsContext } from "../core/types.js";
 
 /**
@@ -62,6 +62,7 @@ export function backendKind(ctx: FsContext, server?: ServerLike): BackendKind {
 }
 
 export function createBackend(ctx: FsContext, server?: ServerLike): ExecutionBackend {
+  const timeoutMs = resolveTimeoutMs(ctx.env);
   if (backendKind(ctx, server) === "daemon") {
     // The daemon process resolves OAuth itself from the propagated env
     // (MCP2CLI_OAUTH) in runDaemonMain; fallback stays direct-spawn here.
@@ -69,8 +70,9 @@ export function createBackend(ctx: FsContext, server?: ServerLike): ExecutionBac
       ctx,
       fallbackToDirectSpawn: true,
       daemonEntry: daemonEntryPath(ctx),
+      requestTimeoutMs: timeoutMs,
     });
   }
   const auth = createOAuthHeaderResolver(ctx);
-  return new DirectSpawnBackend({ auth });
+  return new DirectSpawnBackend({ auth, timeoutMs });
 }
