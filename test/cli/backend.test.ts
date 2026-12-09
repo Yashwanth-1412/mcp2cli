@@ -8,6 +8,28 @@ function ctx(env: Record<string, string>): FsContext {
   return { home: "/tmp/home", cwd: "/tmp/work", platform: process.platform, env };
 }
 
+describe("oauth header resolver", () => {
+  it("is undefined unless MCP2CLI_OAUTH enables it, and never fires for stdio", async () => {
+    const { createOAuthHeaderResolver, oauthEnabledFromEnv } = await import(
+      "../../src/auth/oauth.js"
+    );
+    expect(oauthEnabledFromEnv({})).toBe(false);
+    expect(oauthEnabledFromEnv({ MCP2CLI_OAUTH: "1" })).toBe(true);
+    expect(createOAuthHeaderResolver(ctx({}))).toBeUndefined();
+    const resolver = createOAuthHeaderResolver(ctx({ MCP2CLI_OAUTH: "auto" }));
+    expect(resolver).toBeDefined();
+    const headers = await resolver!({
+      id: "local",
+      name: "local",
+      enabled: true,
+      sourceRefs: [],
+      fingerprint: "x",
+      transport: { kind: "stdio", command: "srv", args: [], env: {} },
+    });
+    expect(headers).toEqual({});
+  });
+});
+
 describe("createBackend", () => {
   it("defaults to direct spawn", () => {
     expect(daemonEnabled(ctx({}))).toBe(false);

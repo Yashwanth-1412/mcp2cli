@@ -28,6 +28,7 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createOAuthHeaderResolver } from "../auth/oauth.js";
 import { cacheDir, defaultFsContext } from "../core/paths.js";
 import type {
   CallResult,
@@ -74,6 +75,12 @@ export interface StartDaemonOptions {
   requestTimeoutMs?: number;
   clientName?: string;
   clientVersion?: string;
+  /**
+   * Optional per-server auth headers for http transports (e.g. OAuth Bearer
+   * tokens), resolved fresh on every (re)connect and merged LAST over static
+   * transport headers. Values may be secrets: never logged.
+   */
+  auth?: (server: ServerDef) => Promise<Record<string, string>>;
 }
 
 /** Handle to a running daemon (in-process or test-owned). */
@@ -227,6 +234,9 @@ class DaemonImpl {
   private readonly connecting = new Map<string, Promise<ManagedClient>>();
   private readonly clientName: string;
   private readonly clientVersion: string;
+  private readonly authResolver:
+    | ((server: ServerDef) => Promise<Record<string, string>>)
+    | undefined;
   private readonly requestTimeoutMs: number;
   private readonly idleTtlMs: number;
   private idleTimer: NodeJS.Timeout | undefined;
@@ -247,8 +257,10 @@ class DaemonImpl {
       requestTimeoutMs: number;
       clientName: string;
       clientVersion: string;
+      auth?: (server: ServerDef) => Promise<Record<string, string>>;
     },
   ) {
+    this.authResolver = opts.auth;
     this.idleTtlMs = opts.idleTtlMs;
     this.requestTimeoutMs = opts.requestTimeoutMs;
     this.clientName = opts.clientName;
@@ -453,7 +465,7 @@ class DaemonImpl {
   }
 
   private clientKey(server: ServerDef): string {
-    return `${server.id} ${server.fingerprint}`;
+    return `${server.id}\u0000${server.fingerprint}`;
   }
 
   /**
@@ -502,7 +514,17 @@ class DaemonImpl {
     const { signal, cancel } = abortAfter(this.requestTimeoutMs);
     try {
       try {
-        await client.connect(this.createTransport(server), {
+        let extraHeaders: Record<string, string> = {};
+        if (this.authResolver && server.transport.kind === "http") {
+          try {
+            extraHeaders = await this.authResolver(server);
+          } catch (err) {
+            throw new Error(
+              `mcp2cli: server "${server.id}": oauth: ${messageOf(err)}`,
+            );
+          }
+        }
+        await client.connect(this.createTransport(server, extraHeaders), {
           signal,
           timeout: this.requestTimeoutMs,
         });
@@ -524,6 +546,7 @@ class DaemonImpl {
 
   private createTransport(
     server: ServerDef,
+    extraHeaders: Record<string, string> = {},
   ): StdioClientTransport | StreamableHTTPClientTransport {
     const transport = server.transport;
     if (transport.kind === "stdio") {
@@ -546,8 +569,9 @@ class DaemonImpl {
         throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
       }
       // Header values may contain secrets: pass through, never log.
+      // Auth-resolved headers (e.g. OAuth Bearer) merge LAST.
       return new StreamableHTTPClientTransport(url, {
-        requestInit: { headers: { ...transport.headers } },
+        requestInit: { headers: { ...transport.headers, ...extraHeaders } },
       });
     }
     const _exhaustive: never = transport;
@@ -680,6 +704,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
     requestTimeoutMs,
     clientName,
     clientVersion,
+    auth: opts.auth,
   });
   try {
     await daemon.listen();
@@ -696,7 +721,8 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonHandl
  * signal, or the `shutdown` op, then exits.
  */
 export async function runDaemonMain(): Promise<void> {
-  const handle = await startDaemon({ ctx: defaultFsContext() });
+  const ctx = defaultFsContext();
+  const handle = await startDaemon({ ctx, auth: createOAuthHeaderResolver(ctx) });
   await handle.waitClosed();
 }
 

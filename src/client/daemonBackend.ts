@@ -293,7 +293,15 @@ export class DaemonBackend implements ExecutionBackend {
       const child = spawn(process.execPath, [this.daemonEntry], {
         detached: true,
         stdio: "ignore",
-        env: { ...process.env, MCP2CLI_CACHE_DIR: cacheDir(this.ctx) },
+        // Propagate injected ctx env (e.g. MCP2CLI_OAUTH) so the daemon
+        // resolves auth exactly as the CLI was configured.
+        env: {
+          ...process.env,
+          ...Object.fromEntries(
+            Object.entries(this.ctx.env).filter(([, v]) => v !== undefined),
+          ),
+          MCP2CLI_CACHE_DIR: cacheDir(this.ctx),
+        },
       });
       child.unref();
       child.on("error", () => {

@@ -49,7 +49,7 @@ import { dirname } from "node:path";
 import { posix, win32 } from "node:path";
 import { mkdir, writeFile, readFile, chmod, rm } from "node:fs/promises";
 import { cacheDir } from "../core/paths.js";
-import type { FsContext } from "../core/types.js";
+import type { FsContext, ServerDef } from "../core/types.js";
 import type {
   OAuthClientProvider,
   OAuthDiscoveryState,
@@ -370,12 +370,17 @@ export function handleCallbackUrl(
 export async function defaultOpener(url: string): Promise<void> {
   try {
     const platform = process.platform;
+    // Windows: rundll32 arg-passing avoids a shell entirely. The authorize URL
+    // is full of '&' query separators — via `cmd /c start` + shell:true those
+    // would split the URL (and a crafted authorization_endpoint could inject
+    // commands). rundll32 receives the URL as a single argv entry.
     const cmd =
-      platform === "darwin" ? "open" : platform === "win32" ? "start" : "xdg-open";
-    const child = spawn(cmd, [url], {
+      platform === "darwin" ? "open" : platform === "win32" ? "rundll32" : "xdg-open";
+    const args =
+      platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+    const child = spawn(cmd, args, {
       detached: true,
       stdio: "ignore",
-      ...(platform === "win32" ? { shell: true } : {}),
     });
     child.unref();
   } catch {
@@ -1042,4 +1047,36 @@ export async function getAuthorizationHeader(
   const logged = await provider.login();
   if (!logged?.access_token) return undefined;
   return `Bearer ${logged.access_token}`;
+}
+
+/** OAuth is opt-in per environment: MCP2CLI_OAUTH=1|true|auto. */
+export function oauthEnabledFromEnv(env: Record<string, string | undefined>): boolean {
+  const raw = env.MCP2CLI_OAUTH?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "auto";
+}
+
+/**
+ * Shared header resolver used by both backends (DirectSpawn `auth` hook and
+ * the daemon's http transport): one provider per server URL, tokens resolved
+ * fresh per operation (cached -> refresh -> interactive login, see
+ * {@link getAuthorizationHeader}). Returns undefined when OAuth is disabled
+ * in ctx.env, so callers can omit the hook entirely. Stdio servers never
+ * trigger discovery/login.
+ */
+export function createOAuthHeaderResolver(
+  ctx: FsContext,
+): ((server: ServerDef) => Promise<Record<string, string>>) | undefined {
+  if (!oauthEnabledFromEnv(ctx.env)) return undefined;
+  const providers = new Map<string, McpOAuthProvider>();
+  return async (server: ServerDef): Promise<Record<string, string>> => {
+    if (server.transport.kind !== "http") return {};
+    const url = server.transport.url;
+    let provider = providers.get(url);
+    if (!provider) {
+      provider = new McpOAuthProvider({ ctx, serverUrl: url });
+      providers.set(url, provider);
+    }
+    const header = await getAuthorizationHeader(provider);
+    return header ? { Authorization: header } : {};
+  };
 }

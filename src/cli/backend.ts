@@ -1,3 +1,4 @@
+import { createOAuthHeaderResolver } from "../auth/oauth.js";
 import { DaemonBackend } from "../client/daemonBackend.js";
 import { DirectSpawnBackend } from "../client/directSpawn.js";
 import type { ExecutionBackend, FsContext } from "../core/types.js";
@@ -18,6 +19,8 @@ export function daemonEnabled(ctx: FsContext): boolean {
 
 export function createBackend(ctx: FsContext): ExecutionBackend {
   if (daemonEnabled(ctx)) {
+    // The daemon process resolves OAuth itself from the propagated env
+    // (MCP2CLI_OAUTH) in runDaemonMain; fallback stays direct-spawn here.
     return new DaemonBackend({
       ctx,
       fallbackToDirectSpawn: true,
@@ -26,5 +29,6 @@ export function createBackend(ctx: FsContext): ExecutionBackend {
         : {}),
     });
   }
-  return new DirectSpawnBackend();
+  const auth = createOAuthHeaderResolver(ctx);
+  return new DirectSpawnBackend(auth ? { auth } : {});
 }
