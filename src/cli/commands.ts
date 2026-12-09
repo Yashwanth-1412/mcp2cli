@@ -36,7 +36,8 @@ import {
 import type { StoredLoginStatus } from "../auth/oauth.js";
 import { CliError, err, out, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
-import { removeSkillFiles, writeSkillFiles } from "./skillwrite.js";
+import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
+import { installServerSkill, skillInstallName, skillLinkStatus } from "../skills/install.js";
 
 /**
  * Static top-level commands: scan / init / list / doctor / stats /
@@ -115,6 +116,8 @@ export async function runScan(ctx: FsContext, io: CliIo): Promise<number> {
 
 export interface InitOptions {
   yes?: boolean;
+  /** Link generated skills into detected harness skill dirs. Default true. */
+  linkSkills?: boolean;
 }
 
 async function askYesNo(io: CliIo, question: string): Promise<boolean> {
@@ -145,12 +148,13 @@ export function convertAndStore(
   _io: CliIo,
   def: ServerDef,
   tools: ToolDef[],
-): void {
+  opts: { linkSkills?: boolean } = {},
+): WrittenSkill {
   const registry = loadRegistry(ctx);
   upsertServer(registry, def);
   saveRegistry(ctx, registry);
   saveSchemaCache(ctx, def.id, tools);
-  writeSkillFiles(ctx, def, tools);
+  return writeSkillFiles(ctx, def, tools, { linkSkills: opts.linkSkills });
 }
 
 export async function runInit(
@@ -231,9 +235,10 @@ export async function runInit(
   }
   saveRegistry(ctx, registry);
 
+  const linkResults: WrittenSkill[] = [];
   for (const server of merged) {
     const tools = toolsByFingerprint.get(server.fingerprint) ?? [];
-    convertAndStore(ctx, io, server, tools);
+    linkResults.push(convertAndStore(ctx, io, server, tools, { linkSkills: opts.linkSkills }));
   }
 
   for (const warning of reservedNameWarnings(registry)) {
@@ -251,6 +256,20 @@ export async function runInit(
   for (const server of skipped) {
     out(io, `  skipped: ${server.name} (project-scope stdio, no --yes)`);
   }
+  const linkedCount = linkResults.reduce((n, r) => n + r.linked.length, 0);
+  if (linkedCount > 0) {
+    out(io, `  Skills linked into ${linkedCount} harness location(s).`);
+  }
+  const skippedSeen = new Set<string>();
+  for (const result of linkResults) {
+    for (const skippedLink of result.skipped) {
+      const key = `${skippedLink.root}|${skippedLink.reason}`;
+      if (!skippedSeen.has(key)) {
+        skippedSeen.add(key);
+        err(io, `  skill link skipped in ${skippedLink.root}: ${skippedLink.reason}`);
+      }
+    }
+  }
   if (merged.length > 0) {
     const first = merged[0]!;
     const firstTools = toolsByFingerprint.get(first.fingerprint) ?? [];
@@ -259,7 +278,7 @@ export async function runInit(
     out(io, "Next steps:");
     out(io, `  mcp2cli ${first.id} --list`);
     out(io, `  mcp2cli ${first.id} ${firstTool} --help`);
-    out(io, `  Skills written to ${skillsStoreDir(ctx)}/${first.id}/ (+ agent copy at .agents/skills/${first.id}/)`);
+    out(io, `  Skills written to ${skillsStoreDir(ctx)}/${first.id}/ (+ agent copy at .agents/skills/${skillInstallName(first.id)}/)`);
   }
   return merged.length > 0 ? 0 : 1;
 }
@@ -281,6 +300,8 @@ export interface AddOptions {
   cwd?: string;
   noProbe?: boolean;
   force?: boolean;
+  /** Link the generated skill into detected harness skill dirs. Default true. */
+  linkSkills?: boolean;
 }
 
 /**
@@ -556,16 +577,22 @@ export async function runAdd(
     // orphaned reference pages behind.
     removeSkillFiles(ctx, id);
   }
-  convertAndStore(ctx, io, def, tools);
+  const written = convertAndStore(ctx, io, def, tools, { linkSkills: opts.linkSkills });
 
   out(io, `Added server "${id}".`);
+  if (written.linked.length > 0) {
+    out(io, `Skills linked into ${written.linked.length} harness location(s).`);
+  }
+  for (const skippedLink of written.skipped) {
+    err(io, `  skill link skipped in ${skippedLink.root}: ${skippedLink.reason}`);
+  }
   out(io, "");
   out(io, "Next steps:");
   out(io, `  mcp2cli ${id} --list`);
   if (tools.length > 0) {
     out(io, `  mcp2cli ${id} ${tools[0]!.name} --help`);
   }
-  out(io, `  Skills written to ${skillsStoreDir(ctx)}/${id}/ (+ agent copy at .agents/skills/${id}/)`);
+  out(io, `  Skills written to ${skillsStoreDir(ctx)}/${id}/ (+ agent copy at .agents/skills/${skillInstallName(id)}/)`);
   return 0;
 }
 
@@ -649,6 +676,19 @@ export async function runDoctor(
     await backend.dispose();
   }
   io.stdout(`${formatTable(["server", "status", "detail"], rows)}\n`);
+  for (const server of servers) {
+    const linkedLabels = skillLinkStatus(ctx, server.id)
+      .filter((state) => state.status === "linked")
+      .map((state) => state.label);
+    if (linkedLabels.length > 0) {
+      out(io, `skills ${server.id}: linked (${linkedLabels.join(", ")})`);
+    } else {
+      err(
+        io,
+        `skills ${server.id}: not linked into any harness skill dir — run "mcp2cli update ${server.id}"`,
+      );
+    }
+  }
   return 0;
 }
 
@@ -734,11 +774,14 @@ export async function runRemove(
   removeServer(registry, serverId);
   saveRegistry(ctx, registry);
   removeSchemaCache(ctx, serverId);
-  removeSkillFiles(ctx, serverId);
+  const unlinked = removeSkillFiles(ctx, serverId);
   out(
     io,
     `Removed server "${serverId}" (registry entry, schema cache, generated skills). Original harness configs were not touched.`,
   );
+  if (unlinked.length > 0) {
+    out(io, `Skill links removed from ${unlinked.length} location(s).`);
+  }
   return 0;
 }
 
@@ -748,6 +791,7 @@ export async function runUpdate(
   ctx: FsContext,
   io: CliIo,
   serverId?: string,
+  opts: { linkSkills?: boolean } = {},
 ): Promise<number> {
   const registry = loadRegistry(ctx);
   let targets = listServers(registry);
@@ -792,9 +836,11 @@ export async function runUpdate(
       const previous = loadSchemaCache(ctx, server.id);
       if (previous && schemaHash(live) === previous.schemaHash) {
         out(io, `${server.id}: unchanged (${live.length} tool(s))`);
+        // Repair skill links even when the schema did not change.
+        if (opts.linkSkills !== false) installServerSkill(ctx, server.id);
       } else {
         saveSchemaCache(ctx, server.id, live);
-        writeSkillFiles(ctx, resolved, live);
+        writeSkillFiles(ctx, resolved, live, { linkSkills: opts.linkSkills });
         out(io, `${server.id}: updated (${live.length} tool(s))`);
       }
       upsertServer(registry, resolved);

@@ -77,8 +77,9 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .command("init")
     .description("Scan Claude/Cursor/Codex/OpenCode configs and convert every MCP server found")
     .option("--yes", "Probe project-scope stdio servers without prompting")
-    .action(async (options: { yes?: boolean }) => {
-      programExitCode = await runInit(ctx, io, { yes: options.yes });
+    .option("--no-link-skills", "Do not link generated skills into harness skill dirs (~/.agents/skills etc)")
+    .action(async (options: { yes?: boolean; linkSkills?: boolean }) => {
+      programExitCode = await runInit(ctx, io, { yes: options.yes, linkSkills: options.linkSkills });
     });
 
   program
@@ -125,8 +126,9 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .command("update")
     .description("Re-probe a server, refresh its cached schema and regenerate its skill if tools changed")
     .argument("[server]", "Server id (omit for all)")
-    .action(async (server?: string) => {
-      programExitCode = await runUpdate(ctx, io, server);
+    .option("--no-link-skills", "Do not link generated skills into harness skill dirs (~/.agents/skills etc)")
+    .action(async (server: string | undefined, options: { linkSkills?: boolean }) => {
+      programExitCode = await runUpdate(ctx, io, server, { linkSkills: options.linkSkills });
     });
 
   program
@@ -188,6 +190,7 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .option("--cwd <dir>", "Working directory for stdio servers")
     .option("--no-probe", "Save without verifying reachability")
     .option("--force", "Replace an existing entry with the same id")
+    .option("--no-link-skills", "Do not link the generated skill into harness skill dirs (~/.agents/skills etc)")
     .action(
       async (
         name: string,
@@ -202,6 +205,7 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
           cwd?: string;
           probe?: boolean;
           force?: boolean;
+          linkSkills?: boolean;
         },
       ) => {
         programExitCode = await runAdd(ctx, io, name, {
@@ -215,6 +219,7 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
           ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
           ...(options.probe === false ? { noProbe: true } : {}),
           ...(options.force !== undefined ? { force: options.force } : {}),
+          ...(options.linkSkills !== undefined ? { linkSkills: options.linkSkills } : {}),
         });
       },
     );

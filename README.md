@@ -121,14 +121,14 @@ Claude Code        Cursor             Codex              OpenCode
 
 | Command | What it does |
 | --- | --- |
-| `mcp2cli init [--yes]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. `--yes` accepts defaults for non-interactive use. |
+| `mcp2cli init [--yes] [--no-link-skills]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. Generated skills are automatically linked into detected harness skill dirs (`~/.agents/skills`, plus OpenCode/Claude/Cursor/Codex when present) so agents discover them with no extra setup. `--yes` accepts defaults for non-interactive use; `--no-link-skills` skips auto-linking. |
 | `mcp2cli scan` | List MCP servers found in existing harness configs. Read-only; secrets redacted. |
-| `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth]) [--cwd <dir>] [--no-probe] [--force]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does. `--oauth` opts a remote server into Bearer-token login. |
+| `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth]) [--cwd <dir>] [--no-probe] [--force] [--no-link-skills]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does (including auto-linking). `--oauth` opts a remote server into Bearer-token login. |
 | `mcp2cli list` | List converted servers and their tools. |
 | `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift. `--offline` uses the cache without probing servers. |
 | `mcp2cli stats [--server ID] [--json] [--reset]` | Show local usage statistics. `--json` emits the aggregate; `--reset` deletes the log. |
 | `mcp2cli remove <server>` | Remove a converted server: registry entry, cached schema and generated skill. Harness configs are not touched. |
-| `mcp2cli update [server]` | Re-probe a server (or all servers), refresh the cached schema and regenerate its skill if the tools changed. |
+| `mcp2cli update [server] [--no-link-skills]` | Re-probe a server (or all servers), refresh the cached schema and regenerate its skill if the tools changed; also repairs skill links. |
 | `mcp2cli alias <server> [short]` | Create a short per-server shim, for example `gitlab <tool>` in place of `mcp2cli gitlab <tool>`. |
 
 ### Dynamic commands
