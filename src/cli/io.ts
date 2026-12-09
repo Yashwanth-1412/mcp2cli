@@ -22,31 +22,49 @@ export interface CliIo {
   isTTY?: boolean;
   /**
    * Read one line of interactive input. Tests inject a queue; production
-   * uses the default readline implementation over process.stdin when
-   * attached to a TTY. Absent entirely when there is no line source.
+   * uses the default implementation over process.stdin (TTY question, or
+   * queued lines when stdin is piped). Absent entirely when there is no
+   * line source.
    */
   readLine?: () => Promise<string>;
 }
 
-/** Default line reader: readline over process.stdin (TTY only, else ""). */
-async function defaultReadLine(): Promise<string> {
-  if (!process.stdin.isTTY) return "";
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    return await new Promise<string>((resolve) => {
-      rl.question("", resolve);
-    });
-  } finally {
-    rl.close();
-  }
+/**
+ * Default line reader over process.stdin, for both interactive and piped use:
+ * - TTY: one readline question per call (closed immediately after, so a
+ *   finished command never hangs waiting on stdin).
+ * - Piped: stdin is read to EOF once and its lines are queued, so
+ *   `echo <redirect-url> | mcp2cli login <server> --manual` works headless.
+ */
+function makeDefaultReadLine(io: CliIo): () => Promise<string> {
+  let pipedLines: string[] | null = null;
+  let pipedIndex = 0;
+  return async (): Promise<string> => {
+    if (!process.stdin.isTTY) {
+      if (pipedLines === null) {
+        const text = await readStdinText(io);
+        pipedLines = text.split(/\r?\n/);
+      }
+      return pipedLines[pipedIndex++] ?? "";
+    }
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      return await new Promise<string>((resolve) => {
+        rl.question("", resolve);
+      });
+    } finally {
+      rl.close();
+    }
+  };
 }
 
 export function defaultIo(): CliIo {
-  return {
+  const io: CliIo = {
     stdout: (text: string) => process.stdout.write(text),
     stderr: (text: string) => process.stderr.write(text),
-    readLine: defaultReadLine,
   };
+  io.readLine = makeDefaultReadLine(io);
+  return io;
 }
 
 /** Write one line (plus `\n`) to stdout. */
