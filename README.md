@@ -123,6 +123,7 @@ Claude Code        Cursor             Codex              OpenCode
 | --- | --- |
 | `mcp2cli init [--yes]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. `--yes` accepts defaults for non-interactive use. |
 | `mcp2cli scan` | List MCP servers found in existing harness configs. Read-only; secrets redacted. |
+| `mcp2cli add <name> (--stdio <cmdline> \| --command <exe> [--arg …] [--env K=V …] \| --url <url> [--header K:V …] [--oauth]) [--cwd <dir>] [--no-probe] [--force]` | Manually add a server that is in no harness config. Probes it, then caches its schema and generates its skill like `init` does. `--oauth` opts a remote server into Bearer-token login. |
 | `mcp2cli list` | List converted servers and their tools. |
 | `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift. `--offline` uses the cache without probing servers. |
 | `mcp2cli stats [--server ID] [--json] [--reset]` | Show local usage statistics. `--json` emits the aggregate; `--reset` deletes the log. |
