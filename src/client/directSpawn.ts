@@ -21,6 +21,20 @@ export interface DirectSpawnOptions {
   timeoutMs?: number;
   clientName?: string;
   clientVersion?: string;
+  /**
+   * Optional per-server auth headers, resolved fresh for every operation
+   * (so expiring OAuth tokens are refreshed on demand). The returned headers
+   * are merged LAST over the static transport headers, so auth wins on key
+   * conflicts. Values may be secrets: they are passed through and never logged.
+   *
+   * Integration note: this manual-header path is used INSTEAD of the SDK
+   * `StreamableHTTPClientTransport` `authProvider` option (which needs a
+   * connect → UnauthorizedError → finishAuth → reconnect dance that a
+   * one-shot spawn-per-call backend cannot park between calls). The OAuth
+   * provider in `src/auth/oauth.ts` implements the SDK `OAuthClientProvider`
+   * interface for future (daemon) transport use; DirectSpawn stays on headers.
+   */
+  auth?: (server: ServerDef) => Promise<Record<string, string>>;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -68,11 +82,13 @@ export class DirectSpawnBackend implements ExecutionBackend {
   private readonly timeoutMs: number;
   private readonly clientName: string;
   private readonly clientVersion: string;
+  private readonly auth?: (server: ServerDef) => Promise<Record<string, string>>;
 
   constructor(opts: DirectSpawnOptions = {}) {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.clientName = opts.clientName ?? DEFAULT_CLIENT_NAME;
     this.clientVersion = opts.clientVersion ?? DEFAULT_CLIENT_VERSION;
+    this.auth = opts.auth;
   }
 
   async listTools(server: ServerDef): Promise<ToolDef[]> {
@@ -149,7 +165,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
     // One-shot backend: nothing is retained between operations.
   }
 
-  private createTransport(server: ServerDef): StdioClientTransport | StreamableHTTPClientTransport {
+  private async createTransport(server: ServerDef): Promise<StdioClientTransport | StreamableHTTPClientTransport> {
     const transport = server.transport;
     if (transport.kind === "stdio") {
       // Spawn the command as-is; never use a shell. Cross-platform process
@@ -172,8 +188,19 @@ export class DirectSpawnBackend implements ExecutionBackend {
         throw new Error(`mcp2cli: server "${server.id}": invalid http url`);
       }
       // Header values may contain secrets: pass through, never log.
+      // `auth` headers merge LAST so fresh tokens win over static config.
+      let authHeaders: Record<string, string> = {};
+      if (this.auth) {
+        try {
+          authHeaders = await this.auth(server);
+        } catch (err) {
+          throw new Error(
+            `mcp2cli: server "${server.id}": auth failed: ${messageOf(err)}`,
+          );
+        }
+      }
       return new StreamableHTTPClientTransport(url, {
-        requestInit: { headers: { ...transport.headers } },
+        requestInit: { headers: { ...transport.headers, ...authHeaders } },
       });
     }
     const _exhaustive: never = transport;
@@ -194,7 +221,7 @@ export class DirectSpawnBackend implements ExecutionBackend {
     const { signal, cancel } = withTimeout(this.timeoutMs);
     try {
       try {
-        await client.connect(this.createTransport(server), {
+        await client.connect(await this.createTransport(server), {
           signal,
           timeout: this.timeoutMs,
         });
