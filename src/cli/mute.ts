@@ -415,11 +415,9 @@ function opencodeConfigDir(ctx: FsContext): string {
     : joinFor(ctx, ctx.env.XDG_CONFIG_HOME ?? joinFor(ctx, ctx.home, ".config"), "opencode");
 }
 
-function slashTargets(ctx: FsContext): SlashTarget[] {
-  const targets: SlashTarget[] = [];
-  const claudeDir = joinFor(ctx, ctx.home, ".claude");
-  if (existsSync(claudeDir) || existsSync(joinFor(ctx, ctx.home, ".claude.json"))) {
-    targets.push({
+function claudeSlashTargets(ctx: FsContext, claudeDir: string): SlashTarget[] {
+  return [
+    {
       label: "claude/skills",
       dir: joinFor(ctx, claudeDir, "skills"),
       files: {
@@ -427,9 +425,9 @@ function slashTargets(ctx: FsContext): SlashTarget[] {
         "mcp2cli-unmute/SKILL.md": claudeUnmuteTemplate(),
       },
       install: true,
-    });
+    },
     // Legacy pre-skills location: uninstall-only, so stale installs get cleaned.
-    targets.push({
+    {
       label: "claude/commands (legacy)",
       dir: joinFor(ctx, claudeDir, "commands"),
       files: {
@@ -437,33 +435,37 @@ function slashTargets(ctx: FsContext): SlashTarget[] {
         "mcp2cli-unmute.md": claudeUnmuteTemplate(),
       },
       install: false,
-    });
-  }
-  const opencodeDir = opencodeConfigDir(ctx);
-  if (existsSync(opencodeDir)) {
-    targets.push({
+    },
+  ];
+}
+
+function opencodeSlashTargets(ctx: FsContext, opencodeBase: string): SlashTarget[] {
+  return [
+    {
       label: "opencode/commands",
-      dir: joinFor(ctx, opencodeDir, "commands"),
+      dir: joinFor(ctx, opencodeBase, "commands"),
       files: {
         "mcp2cli-mute.md": opencodeMuteTemplate(),
         "mcp2cli-unmute.md": opencodeUnmuteTemplate(),
       },
       install: true,
-    });
+    },
     // Legacy singular dir: uninstall-only.
-    targets.push({
+    {
       label: "opencode/command (legacy)",
-      dir: joinFor(ctx, opencodeDir, "command"),
+      dir: joinFor(ctx, opencodeBase, "command"),
       files: {
         "mcp2cli-mute.md": opencodeMuteTemplate(),
         "mcp2cli-unmute.md": opencodeUnmuteTemplate(),
       },
       install: false,
-    });
-  }
-  const cursorDir = joinFor(ctx, ctx.home, ".cursor");
-  if (existsSync(cursorDir)) {
-    targets.push({
+    },
+  ];
+}
+
+function cursorSlashTargets(ctx: FsContext, cursorDir: string): SlashTarget[] {
+  return [
+    {
       label: "cursor/commands",
       dir: joinFor(ctx, cursorDir, "commands"),
       files: {
@@ -471,22 +473,71 @@ function slashTargets(ctx: FsContext): SlashTarget[] {
         "mcp2cli-unmute.md": cursorUnmuteCommand(),
       },
       install: true,
-    });
-    targets.push({
+    },
+    {
       label: "cursor/rules",
       dir: joinFor(ctx, cursorDir, "rules"),
       files: { "mcp2cli.mdc": CURSOR_RULE },
       install: true,
-    });
+    },
+  ];
+}
+
+/** User-level (global) slash targets under the harness homes in `ctx.home`. */
+function globalSlashTargets(ctx: FsContext): SlashTarget[] {
+  const targets: SlashTarget[] = [];
+  const claudeDir = joinFor(ctx, ctx.home, ".claude");
+  if (existsSync(claudeDir) || existsSync(joinFor(ctx, ctx.home, ".claude.json"))) {
+    targets.push(...claudeSlashTargets(ctx, claudeDir));
+  }
+  const opencodeDir = opencodeConfigDir(ctx);
+  if (existsSync(opencodeDir)) {
+    targets.push(...opencodeSlashTargets(ctx, opencodeDir));
+  }
+  const cursorDir = joinFor(ctx, ctx.home, ".cursor");
+  if (existsSync(cursorDir)) {
+    targets.push(...cursorSlashTargets(ctx, cursorDir));
   }
   return targets;
 }
 
-/** `mcp2cli slash install|uninstall` — generate harness slash-command files. */
+/**
+ * Project-level slash targets in `ctx.cwd` (`.claude/skills`,
+ * `.opencode/commands`, `.cursor/…`) for harness project signals present
+ * there. Opt-in via `--project`: files land in the repo working tree.
+ */
+function projectSlashTargets(ctx: FsContext): SlashTarget[] {
+  const targets: SlashTarget[] = [];
+  const claudeDir = joinFor(ctx, ctx.cwd, ".claude");
+  if (existsSync(claudeDir) || existsSync(joinFor(ctx, ctx.cwd, ".mcp.json"))) {
+    targets.push(...claudeSlashTargets(ctx, claudeDir));
+  }
+  const opencodeDir = joinFor(ctx, ctx.cwd, ".opencode");
+  if (
+    existsSync(opencodeDir) ||
+    existsSync(joinFor(ctx, ctx.cwd, "opencode.json")) ||
+    existsSync(joinFor(ctx, ctx.cwd, "opencode.jsonc"))
+  ) {
+    targets.push(...opencodeSlashTargets(ctx, opencodeDir));
+  }
+  const cursorDir = joinFor(ctx, ctx.cwd, ".cursor");
+  if (existsSync(cursorDir)) {
+    targets.push(...cursorSlashTargets(ctx, cursorDir));
+  }
+  return targets;
+}
+
+export interface SlashOptions {
+  /** Install into the current project instead of user (global) harness dirs. */
+  project?: boolean;
+}
+
+/** `mcp2cli slash install|uninstall [--project]` — generate harness slash-command files. */
 export async function runSlash(
   ctx: FsContext,
   io: CliIo,
   action: string = "install",
+  opts: SlashOptions = {},
 ): Promise<number> {
   if (action !== "install" && action !== "uninstall") {
     throw new CliError(
@@ -494,9 +545,14 @@ export async function runSlash(
       2,
     );
   }
-  const targets = slashTargets(ctx);
+  const targets = opts.project ? projectSlashTargets(ctx) : globalSlashTargets(ctx);
   if (targets.length === 0) {
-    out(io, "No supported harness homes detected (looked for ~/.claude, the OpenCode config dir, ~/.cursor).");
+    out(
+      io,
+      opts.project
+        ? "No supported harness project signals detected in the current directory (looked for .claude/ or .mcp.json, .opencode/ or opencode.json(c), .cursor/)."
+        : "No supported harness homes detected (looked for ~/.claude, the OpenCode config dir, ~/.cursor).",
+    );
     return 0;
   }
   if (action === "install") {

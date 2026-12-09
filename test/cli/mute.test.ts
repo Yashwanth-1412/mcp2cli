@@ -277,6 +277,64 @@ describe("mute/unmute (cursor remove-entry)", () => {
   });
 });
 
+describe("mute/unmute (project scope)", () => {
+  it("toggles enabled=false in a project opencode.json and restores bytes", async () => {
+    const { ctx } = makeCtx();
+    const cfgPath = join(ctx.cwd, "opencode.json");
+    const original = `${JSON.stringify(
+      {
+        mcp: {
+          fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: true },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "project" }],
+      }),
+    );
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcp: Record<string, { enabled?: boolean }>;
+    };
+    expect(muted.mcp.fixture?.enabled).toBe(false);
+
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("removes and restores a Claude project .mcp.json entry", async () => {
+    const { ctx } = makeCtx();
+    const cfgPath = join(ctx.cwd, ".mcp.json");
+    const original = `${JSON.stringify(
+      { mcpServers: { fixture: { command: "npx", args: ["srv"] } } },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(cfgPath, original, "utf8");
+    seed(
+      ctx,
+      baseServer({
+        sourceRefs: [{ harness: "claude-code", path: cfgPath, key: "fixture", scope: "project" }],
+      }),
+    );
+
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const muted = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(muted.mcpServers.fixture).toBeUndefined();
+
+    expect(await main(["node", "mcp2cli", "unmute", "fixture"], ctx, memIo())).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+});
+
 describe("slash install/uninstall", () => {
   it("writes claude/opencode commands and a cursor rule; uninstall removes them", async () => {
     const { ctx } = makeCtx();
@@ -361,5 +419,31 @@ describe("slash install/uninstall", () => {
     expect(await main(["node", "mcp2cli", "slash", "uninstall"], ctx, memIo())).toBe(0);
     expect(existsSync(legacyClaude)).toBe(false);
     expect(existsSync(legacyOpencode)).toBe(false);
+  });
+
+  it("installs project-level slash files with --project and leaves global dirs alone", async () => {
+    const { ctx } = makeCtx();
+    // Project harness signals in cwd: .mcp.json (claude), opencode.json, .cursor/.
+    writeFileSync(join(ctx.cwd, ".mcp.json"), "{}\n", "utf8");
+    writeFileSync(join(ctx.cwd, "opencode.json"), "{}\n", "utf8");
+    mkdirSync(join(ctx.cwd, ".cursor"), { recursive: true });
+
+    expect(await main(["node", "mcp2cli", "slash", "install", "--project"], ctx, memIo())).toBe(0);
+    const claudeSkill = join(ctx.cwd, ".claude", "skills", "mcp2cli-mute", "SKILL.md");
+    const opencodeCmd = join(ctx.cwd, ".opencode", "commands", "mcp2cli-mute.md");
+    const cursorCmd = join(ctx.cwd, ".cursor", "commands", "mcp2cli-mute.md");
+    const cursorRule = join(ctx.cwd, ".cursor", "rules", "mcp2cli.mdc");
+    expect(readFileSync(claudeSkill, "utf8")).toContain("disable-model-invocation: true");
+    expect(existsSync(opencodeCmd)).toBe(true);
+    expect(existsSync(cursorCmd)).toBe(true);
+    expect(readFileSync(cursorRule, "utf8")).toContain("alwaysApply: true");
+    // Global (home) dirs untouched by a project install.
+    expect(existsSync(join(ctx.home, ".claude", "skills", "mcp2cli-mute", "SKILL.md"))).toBe(false);
+
+    expect(await main(["node", "mcp2cli", "slash", "uninstall", "--project"], ctx, memIo())).toBe(0);
+    expect(existsSync(claudeSkill)).toBe(false);
+    expect(existsSync(opencodeCmd)).toBe(false);
+    expect(existsSync(cursorCmd)).toBe(false);
+    expect(existsSync(cursorRule)).toBe(false);
   });
 });

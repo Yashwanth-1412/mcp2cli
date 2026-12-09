@@ -317,8 +317,9 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .command("slash")
     .description("Install/uninstall harness slash commands (/mcp2cli-mute, /mcp2cli-unmute) that drive mute/unmute")
     .argument("[action]", "install | uninstall (default: install)")
-    .action(async (action?: string) => {
-      programExitCode = await runSlash(ctx, io, action ?? "install");
+    .option("--project", "Install into the current project (.claude/skills, .opencode/commands, .cursor/) instead of user (global) harness dirs")
+    .action(async (action: string | undefined, options: { project?: boolean }) => {
+      programExitCode = await runSlash(ctx, io, action ?? "install", { project: options.project });
     });
 
   return program;
