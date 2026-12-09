@@ -1,30 +1,270 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="72" height="72" alt="mcp2cli">
+</p>
 
 # mcp2cli
 
-**MCP servers you already have, as CLIs your agents can actually compose.**
+**Every MCP server you already configured, as a CLI your agent can compose.**
 
-Direct MCP tool-calling loads every tool schema into context up front, routes
-every intermediate result through the model, and needs one LLM round-trip per
-chained call. `mcp2cli` converts each already-configured MCP server (Claude
-Code, Cursor, Codex, OpenCode) into short pipe-friendly commands plus a
-generated agent skill — nothing loaded until invoked, intermediates stay in
-the pipe, one shell step replaces N model round-trips.
+`mcp2cli` scans Claude Code, Cursor, Codex and OpenCode configs, imports the
+servers it finds, and exposes each one as `mcp2cli <server> <tool>`. Results are
+JSON on stdout, so they pipe into `jq` and into the next command. A generated
+skill teaches an agent the command surface without loading every tool schema
+into every prompt.
+
+MCP stays the backend protocol. The CLI is the agent-facing surface.
+
+> **Status:** pre-1.0 (v0.1 in development). The command surface below is the
+> contract this repository builds against; see [docs/PLAN.md](docs/PLAN.md) for
+> what has landed and what comes next.
+
+## Quickstart
 
 ```bash
-npx mcp2cli init                                   # scan + convert everything found
-mcp2cli gitlab list-merge-requests --project-id 123 | jq '.[].title'
-mcp2cli stats                                      # local usage stats, on your machine only
+npx mcp2cli init
+mcp2cli gitlab list_merge_requests --project-id 123 | jq -r '.[].title'
+mcp2cli stats
 ```
 
-- **Zero migration:** your existing harness configs are read, never rewritten.
-- **Zero install:** `npx`, Node ≥ 20. No Python, no API keys, no AI required.
-- **Zero config tax in context:** skills load on demand; tool schemas live in
-  a local cache, not your prompt.
-- **Private by default:** secrets are referenced, never copied or printed;
-  usage stats are local-only, with no telemetry.
+1. `init` scans your harness configs and converts every MCP server it finds.
+2. Any converted server becomes a command. Output is JSON on stdout, so
+   filtering happens in the shell instead of in the model.
+3. `stats` shows which servers and tools you actually use, from a log stored
+   only on this machine.
 
-> Status: v0.1 in active development. See [docs/PLAN.md](docs/PLAN.md) for
-> the design, architecture and roadmap.
+Node.js ≥ 20. No account, no API key, no AI call.
 
-Created in [T3 Code](https://t3.codes).
+[Examples](docs/examples.md) · [Design and roadmap](docs/PLAN.md) · [Development](docs/DEVELOPMENT.md)
+
+## Why mcp2cli
+
+Direct MCP tool-calling charges three taxes to a coding agent.
+
+### 1. Schema tax
+
+Most MCP clients load every tool definition — name, description and full JSON
+`inputSchema` — into context at session start, whether the agent uses those
+tools or not. The larger the server catalog, the more context is spent before
+the model reads the request.
+
+### 2. Babysitting tax
+
+Every intermediate result flows through the model, even when it is only being
+copied into the next call. Anthropic's
+[Code execution with MCP](https://www.anthropic.com/engineering/code-execution-with-mcp)
+walks through one Drive-to-Salesforce example where filtering in an execution
+environment changed the flow from 150,000 to 2,000 tokens. That is a single
+vendor example, not a general benchmark — but it shows the mechanic: data that
+does not need model attention should not cross the model.
+
+### 3. Composition tax
+
+Chaining tools directly takes one model round-trip per hop. A shell pipeline
+takes one process per hop:
+
+```bash
+mcp2cli gitlab list_merge_requests --project-id 123 \
+  | jq -r '.[] | select(.draft == false) | .iid' \
+  | head -n 5 \
+  | xargs -I{} mcp2cli gitlab get_merge_request --project-id 123 --merge-request-iid {}
+```
+
+### Where this fits
+
+[Scale Labs compared MCP, CLI, both and hybrid interfaces](https://labs.scale.com/blog/mcp-vs-cli)
+on the same backend operations. Their main finding is conditional: the interface
+can affect agent performance, but the gap narrows as model capability improves.
+Their recommended setup is a deliberate split — bulk search and listing on the
+CLI, targeted reads and writes on MCP — rather than exposing both interfaces and
+asking the model to choose.
+
+`mcp2cli` is built for that split. Keep the MCP servers you have, keep targeted
+operations on MCP where that is the better fit, and use the CLI for discovery,
+bulk reads and pipeline composition. We make no benchmark claim beyond these
+published findings.
+
+## How it works
+
+```text
+Claude Code        Cursor             Codex              OpenCode
+~/.claude.json     ~/.cursor/mcp.json ~/.codex/config.toml ~/.config/opencode/
+.mcp.json          .cursor/mcp.json   .codex/config.toml   opencode.json(c)
+      \                 |                  |                   /
+       +----------------+------------------+------------------+
+                                  |
+                             mcp2cli scan          read-only discovery
+                                  |
+                     dedupe by transport fingerprint
+                                  |
+             registry.json + cached tools/list schema
+                       |                        |
+          skills/<server>/SKILL.md     mcp2cli <server> <tool>
+          lean index + lazy refs       flags from the cached schema
+```
+
+1. **Scan** the global and project configs of the four supported harnesses.
+   Discovery reads files only; it does not execute servers or print secrets.
+2. **Import by reference** into a local registry. Servers reachable through
+   several harnesses collapse into one entry by transport fingerprint; name
+   collisions between different servers are namespaced (for example
+   `github-claude`).
+3. **Probe once and cache** the server's `tools/list` response, stamped with a
+   schema hash. Parameter flags for each tool are generated from that cached
+   schema at startup — there is no per-tool code generation.
+4. **Generate a static skill** per server: a lean `SKILL.md` index plus one
+   reference file per tool, loaded on demand.
+5. **Run on demand.** Arguments are validated locally against the schema, the
+   server is spawned or connected for the call, and the result is shaped for a
+   pipe. Nothing is preloaded just because it exists.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `mcp2cli init [--yes]` | Scan all supported harness configs, import every server found, cache schemas and generate skills. `--yes` accepts defaults for non-interactive use. |
+| `mcp2cli scan` | List MCP servers found in existing harness configs. Read-only; secrets redacted. |
+| `mcp2cli list` | List converted servers and their tools. |
+| `mcp2cli doctor [--offline]` | Check the registry, server reachability and schema drift. `--offline` uses the cache without probing servers. |
+| `mcp2cli stats [--server ID] [--json] [--reset]` | Show local usage statistics. `--json` emits the aggregate; `--reset` deletes the log. |
+| `mcp2cli remove <server>` | Remove a converted server: registry entry, cached schema and generated skill. Harness configs are not touched. |
+| `mcp2cli update [server]` | Re-probe a server (or all servers), refresh the cached schema and regenerate its skill if the tools changed. |
+| `mcp2cli alias <server> [short]` | Create a short per-server shim, for example `gitlab <tool>` in place of `mcp2cli gitlab <tool>`. |
+
+### Dynamic commands
+
+For every converted server:
+
+```text
+mcp2cli <server> <tool> [flags] [--req-json JSON or --stdin] [output options]
+```
+
+Tool names and parameter flags come from the server's own `tools/list` schema.
+Run `mcp2cli <server> --help` to list tools, or `mcp2cli <server> <tool> --help`
+for the exact flags of one tool.
+
+```bash
+mcp2cli github search_issues --query 'repo:acme/platform is:open' --head 5
+mcp2cli filesystem read_file --path package.json | jq -r '.content' | jq '.scripts'
+mcp2cli notion query_database --req-json '{"database_id":"…","page_size":25}'
+```
+
+Use `--req-json` or `--stdin` when a tool takes nested objects or arrays that
+are awkward to express as flags. `--stdin` reads one JSON object — the complete
+argument object for the tool — from standard input, which makes chained calls
+possible without hand-escaping JSON.
+
+### Output options
+
+Results are compact JSON on stdout by default. Tool errors (`isError`) exit
+non-zero so pipelines fail fast; diagnostics go to stderr so stdout stays
+parseable.
+
+| Option | Effect |
+| --- | --- |
+| `--pretty` | Indent JSON with 2 spaces. For humans; omit it in pipelines. |
+| `--raw` | Emit the result payload as text instead of JSON-shaped output. |
+| `--fields a,b.c` | Project objects down to the listed dotted paths. Arrays are projected element-wise; missing paths are omitted. |
+| `--head N` | Keep the first `N` elements of a top-level array. |
+| `--max-bytes N` | Cap output at `N` UTF-8 bytes and append `…[truncated]`. This applies to the serialized output, so a truncated payload is for inspection, not for `jq`. |
+
+## Migrating from your current setup
+
+`mcp2cli` reads the configs your harnesses already use:
+
+| Harness | Global | Project |
+| --- | --- | --- |
+| Claude Code | `~/.claude.json` | `.mcp.json` |
+| Cursor | `~/.cursor/mcp.json` | `.cursor/mcp.json` |
+| Codex | `~/.codex/config.toml` | `.codex/config.toml` |
+| OpenCode | `~/.config/opencode/opencode.json(c)` | `opencode.json(c)` |
+
+Paths above are the macOS/Linux forms; the adapters use the platform
+equivalent elsewhere. `MCP2CLI_CONFIG_DIR` and `MCP2CLI_CACHE_DIR` override
+where mcp2cli keeps its own state.
+
+**What is never modified.** The harness configs are opened read-only. mcp2cli
+does not add, remove or rewrite server entries, does not disable servers, and
+does not convert a single line of your existing setup.
+
+**Rollback is lossless.** Everything mcp2cli creates lives in its own config and
+cache directories. `mcp2cli remove <server>` deletes one converted server;
+deleting those two directories removes all of it. There is nothing to restore
+in your harness configs.
+
+**Project configs need approval.** A project-scoped stdio server is a command
+in a cloned repository. The first execution of such a server requires explicit
+approval, because probing it runs that command. Global servers were already
+approved by you in your harness; remote HTTP servers do not execute a local
+command.
+
+## Privacy and security
+
+**Local usage stats, no telemetry.** Every tool call appends one record to
+`usage.jsonl` in the cache directory: timestamp, server, tool, success/error,
+duration, request/response byte sizes, and whether output was truncated. It
+never records argument values or response bodies. Nothing is uploaded and
+mcp2cli contains no telemetry path. `mcp2cli stats --reset` deletes the log.
+
+**Secret values stay out of output.** `scan` and `list` print transport
+summaries with credentials, query strings and secret-looking arguments
+redacted. Secret values are never written into generated skills, printed in
+help text, or recorded in stats. The registry does store the normalized
+transport definition so it can launch the same server; treat that file with the
+same care as the source config.
+
+**Registry permissions, honestly.** The registry is plain JSON, not an
+encrypted vault. On POSIX it is written atomically with mode `0600` inside a
+`0700` directory. If your source config embeds a literal token, the registry
+holds the same literal; if it references a secret manager or environment
+variable, that reference is preserved. Prefer secret-manager references over
+inline secrets where your harness supports them.
+
+**Generated skills sanitize untrusted text.** Tool names and descriptions are
+server-controlled. The skill generator strips code fences, headings and links,
+collapses whitespace, and caps descriptions at 400 characters so server text
+cannot shape the skill's structure. That is not a security boundary: generated
+skills label descriptions as untrusted, and agents should treat them as data,
+not instructions.
+
+## Examples
+
+Five end-to-end scenarios — GitLab merge-request triage, filesystem search with
+`grep`, GitHub search with `--fields`/`--head`, nested JSON through
+`--req-json` and `--stdin`, and reading local stats — live in
+[docs/examples.md](docs/examples.md). Each includes commands, an illustrative
+output shape, and the tip that matters for that pattern.
+
+## Roadmap
+
+| Phase | Focus |
+| --- | --- |
+| **v0.1** thin core | Four adapters; import-by-reference and dedupe; stdio and streamable HTTP; schema compiler and cache with drift detection; static skills; `init/scan/list/doctor/stats/remove`; fixture CI on three OSes and Node 20/22. |
+| **v1.0** adoption | Auto-idle daemon; OAuth 2.1 PKCE; SSE fallback; full output shaping; auto-refresh on stale schema; alias shims; Homebrew; public benchmark. |
+| **v2.0** ecosystem | Opt-in, validated AI skill enrichment; adapter plugin API; reversible `mute`/`unmute` with backups. |
+
+Scope exclusions and exit criteria are in [docs/PLAN.md](docs/PLAN.md).
+
+## Development
+
+```bash
+npm install
+npm test
+npm run typecheck
+npm run build
+```
+
+A deterministic stdio fixture server and manual smoke-test instructions are in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Parallel work happens on git
+worktrees, one module per worktree; the module map is in
+[docs/PLAN.md](docs/PLAN.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Before starting a module, read
+[docs/PLAN.md](docs/PLAN.md) for the confirmed decisions — they are constraints,
+not suggestions. Keep changes scoped to one module, add tests for new behavior,
+and run `npm test` plus `npm run typecheck` before opening a pull request.
+
+## License
+
+MIT.
