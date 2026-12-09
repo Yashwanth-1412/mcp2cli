@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { posix, win32 } from "node:path";
+import { createInterface } from "node:readline";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { joinFor, parseJsonLoose } from "../adapters/common.js";
 import { cacheDir } from "../core/paths.js";
-import { getServer, loadRegistry } from "../registry/registry.js";
+import { getServer, listServers, loadRegistry } from "../registry/registry.js";
 import { installServerSkill } from "../skills/install.js";
 import type { FsContext, ServerDef } from "../core/types.js";
-import { CliError, err, out, type CliIo } from "./io.js";
+import { CliError, err, out, stdinIsTTY, type CliIo } from "./io.js";
 
 /**
  * Mute/unmute: disable a server's raw MCP entry in its harness config so
@@ -115,11 +116,34 @@ function requireServer(ctx: FsContext, serverId: string): ServerDef {
   return server;
 }
 
-/** `mcp2cli mute <server>` — disable the raw MCP entry in harness configs. */
-export async function runMute(ctx: FsContext, io: CliIo, serverId: string): Promise<number> {
+export interface MuteOptions {
+  /** Structured JSON output for agents/scripts (instead of prose). */
+  json?: boolean;
+}
+
+function emitJson(io: CliIo, value: unknown): void {
+  io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function fileSummaries(files: MutedFile[]): { path: string; harness: string; mode: MuteMode }[] {
+  return files.map((f) => ({ path: f.path, harness: f.harness, mode: f.mode }));
+}
+
+/** `mcp2cli mute <server> [--json]` — disable the raw MCP entry in harness configs. */
+export async function runMute(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+  opts: MuteOptions = {},
+): Promise<number> {
   const server = requireServer(ctx, serverId);
-  if (loadManifest(ctx, serverId)) {
-    out(io, `"${serverId}" is already muted (unmute with: mcp2cli unmute ${serverId}).`);
+  const existingManifest = loadManifest(ctx, serverId);
+  if (existingManifest) {
+    if (opts.json) {
+      emitJson(io, { server: serverId, status: "already-muted", files: fileSummaries(existingManifest.files) });
+    } else {
+      out(io, `"${serverId}" is already muted (unmute with: mcp2cli unmute ${serverId}).`);
+    }
     return 0;
   }
 
@@ -182,11 +206,15 @@ export async function runMute(ctx: FsContext, io: CliIo, serverId: string): Prom
       // Nothing changed, so no manifest: mcp2cli has nothing to restore
       // on unmute. Re-enabling is the harness config's own toggle.
       installServerSkill(ctx, serverId);
-      out(
-        io,
-        `"${serverId}" is already disabled natively in ${alreadyDisabled.join(", ")}; nothing to mute. ` +
-          `Re-enable it in the harness config to load its raw MCP tools again.`,
-      );
+      if (opts.json) {
+        emitJson(io, { server: serverId, status: "already-disabled", files: [], alreadyDisabled });
+      } else {
+        out(
+          io,
+          `"${serverId}" is already disabled natively in ${alreadyDisabled.join(", ")}; nothing to mute. ` +
+            `Re-enable it in the harness config to load its raw MCP tools again.`,
+        );
+      }
       return 0;
     }
     throw new CliError(
@@ -207,6 +235,11 @@ export async function runMute(ctx: FsContext, io: CliIo, serverId: string): Prom
   // The skill is the replacement context: make sure it is linked.
   installServerSkill(ctx, serverId);
 
+  if (opts.json) {
+    emitJson(io, { server: serverId, status: "muted", files: fileSummaries(files), alreadyDisabled });
+    return 0;
+  }
+
   out(io, `Muted "${serverId}" in ${files.length} config file(s):`);
   for (const file of files) {
     out(io, `  ${file.path} (${file.harness}, ${file.mode === "disable-flag" ? "enabled=false" : "entry removed"})`);
@@ -219,13 +252,22 @@ export async function runMute(ctx: FsContext, io: CliIo, serverId: string): Prom
   return 0;
 }
 
-/** `mcp2cli unmute <server>` — restore the raw MCP entry from backup. */
-export async function runUnmute(ctx: FsContext, io: CliIo, serverId: string): Promise<number> {
+/** `mcp2cli unmute <server> [--json]` — restore the raw MCP entry from backup. */
+export async function runUnmute(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+  opts: MuteOptions = {},
+): Promise<number> {
   const server = requireServer(ctx, serverId);
   void server;
   const manifest = loadManifest(ctx, serverId);
   if (!manifest) {
-    out(io, `"${serverId}" is not muted.`);
+    if (opts.json) {
+      emitJson(io, { server: serverId, status: "not-muted" });
+    } else {
+      out(io, `"${serverId}" is not muted.`);
+    }
     return 0;
   }
 
@@ -288,16 +330,23 @@ export async function runUnmute(ctx: FsContext, io: CliIo, serverId: string): Pr
   if (failures.length > 0) {
     for (const failure of failures) err(io, `unmute: ${failure}`);
     err(io, `Manifest kept at ${dir} so you can retry after fixing the above.`);
+    if (opts.json) {
+      emitJson(io, { server: serverId, status: "error", failures });
+    }
     return 1;
   }
 
   rmSync(dir, { recursive: true, force: true });
-  out(io, `Unmuted "${serverId}" (original harness config entries restored). Takes effect next harness session.`);
+  if (opts.json) {
+    emitJson(io, { server: serverId, status: "unmuted", files: fileSummaries(manifest.files) });
+  } else {
+    out(io, `Unmuted "${serverId}" (original harness config entries restored). Takes effect next harness session.`);
+  }
   return 0;
 }
 
-/** `mcp2cli muted` — list currently muted servers. */
-export async function runMuted(ctx: FsContext, io: CliIo): Promise<number> {
+/** `mcp2cli muted [--json]` — list currently muted servers. */
+export async function runMuted(ctx: FsContext, io: CliIo, opts: MuteOptions = {}): Promise<number> {
   const root = joinFor(ctx, cacheDir(ctx), "muted");
   let ids: string[] = [];
   try {
@@ -309,6 +358,15 @@ export async function runMuted(ctx: FsContext, io: CliIo): Promise<number> {
     ids = [];
   }
   const muted = ids.filter((id) => loadManifest(ctx, id) !== undefined);
+  if (opts.json) {
+    emitJson(io, {
+      muted: muted.map((id) => ({
+        server: id,
+        files: loadManifest(ctx, id)!.files.map((f) => f.path),
+      })),
+    });
+    return 0;
+  }
   if (muted.length === 0) {
     out(io, "No muted servers. Mute one with: mcp2cli mute <server>");
     return 0;
@@ -319,6 +377,119 @@ export async function runMuted(ctx: FsContext, io: CliIo): Promise<number> {
     out(io, `  ${id}  (${manifest.files.map((f) => f.path).join(", ")})`);
   }
   return 0;
+}
+
+// --- interactive picking (human TTY way; agents use explicit args) -----------
+
+async function promptLine(io: CliIo, question: string): Promise<string> {
+  if (io.readLine) {
+    io.stderr(question);
+    return io.readLine();
+  }
+  if (!stdinIsTTY(io)) return "";
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return await new Promise<string>((resolveAnswer) => {
+      rl.question(question, resolveAnswer);
+    });
+  } finally {
+    rl.close();
+  }
+}
+
+function isYesAnswer(answer: string): boolean {
+  const normalized = answer.trim().toLowerCase();
+  return normalized === "y" || normalized === "yes";
+}
+
+interface PickCandidate {
+  id: string;
+  label: string;
+}
+
+/** Numbered picker; returns undefined on cancel/EOF. Loops on bad input. */
+async function pickServer(
+  io: CliIo,
+  candidates: PickCandidate[],
+  verb: string,
+): Promise<string | undefined> {
+  candidates.forEach((candidate, index) => {
+    out(io, `  ${index + 1}) ${candidate.label}`);
+  });
+  for (;;) {
+    const answer = (
+      await promptLine(io, `${verb} which server? (number or name, Enter to cancel): `)
+    ).trim();
+    if (!answer || ["q", "quit", "cancel"].includes(answer.toLowerCase())) return undefined;
+    if (/^\d+$/.test(answer)) {
+      const picked = candidates[Number(answer) - 1];
+      if (picked) return picked.id;
+    }
+    const byId = candidates.find((c) => c.id === answer);
+    if (byId) return byId.id;
+    err(io, `  no server matching ${JSON.stringify(answer)} — try a number or name above.`);
+  }
+}
+
+/** `mcp2cli mute` with no server on a TTY: pick from converted servers, then confirm. */
+export async function runMuteInteractive(
+  ctx: FsContext,
+  io: CliIo,
+  opts: MuteOptions = {},
+): Promise<number> {
+  const servers = listServers(loadRegistry(ctx));
+  if (servers.length === 0) {
+    out(io, `No converted servers yet. Run "mcp2cli init" first.`);
+    return 0;
+  }
+  out(io, "Converted servers:");
+  const candidates = servers.map((s) => ({
+    id: s.id,
+    label: `${s.id}${loadManifest(ctx, s.id) ? "  [muted]" : ""}`,
+  }));
+  const id = await pickServer(io, candidates, "Mute");
+  if (!id) {
+    out(io, "Cancelled — nothing muted.");
+    return 0;
+  }
+  const confirm = await promptLine(
+    io,
+    `Mute ${id}? This disables its raw MCP entry in harness config(s) (reversible). [y/N] `,
+  );
+  if (!isYesAnswer(confirm)) {
+    out(io, "Cancelled — nothing muted.");
+    return 0;
+  }
+  return runMute(ctx, io, id, opts);
+}
+
+/** `mcp2cli unmute` with no server on a TTY: pick from muted servers, then confirm. */
+export async function runUnmuteInteractive(
+  ctx: FsContext,
+  io: CliIo,
+  opts: MuteOptions = {},
+): Promise<number> {
+  const servers = listServers(loadRegistry(ctx)).filter((s) => loadManifest(ctx, s.id));
+  if (servers.length === 0) {
+    out(io, "No muted servers. Mute one with: mcp2cli mute <server>");
+    return 0;
+  }
+  out(io, "Muted servers:");
+  const candidates = servers.map((s) => ({ id: s.id, label: s.id }));
+  const id = await pickServer(io, candidates, "Unmute");
+  if (!id) {
+    out(io, "Cancelled — nothing unmuted.");
+    return 0;
+  }
+  const confirm = await promptLine(
+    io,
+    `Unmute ${id}? Its raw MCP entry is restored in harness config(s). [y/N] `,
+  );
+  if (!isYesAnswer(confirm)) {
+    out(io, "Cancelled — nothing unmuted.");
+    return 0;
+  }
+  return runUnmute(ctx, io, id, opts);
 }
 
 // --- slash command files -----------------------------------------------------

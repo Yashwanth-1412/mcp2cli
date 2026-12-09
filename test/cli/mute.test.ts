@@ -27,7 +27,9 @@ function makeCtx(): { ctx: FsContext; tmp: string } {
   return { ctx, tmp };
 }
 
-function memIo(): CliIo & { outText(): string; errText(): string } {
+function memIo(
+  overrides: Partial<CliIo> = {},
+): CliIo & { outText(): string; errText(): string } {
   let output = "";
   let errorOutput = "";
   return {
@@ -38,9 +40,46 @@ function memIo(): CliIo & { outText(): string; errText(): string } {
       errorOutput += text;
     },
     isTTY: false,
+    ...overrides,
     outText: () => output,
     errText: () => errorOutput,
   };
+}
+
+function lineReader(lines: string[]): () => Promise<string> {
+  const queue = [...lines];
+  return async () => queue.shift() ?? "";
+}
+
+/** Seed one opencode fixture server; returns its config path + original bytes. */
+function seedOpencodeFixture(ctx: FsContext): { cfgPath: string; original: string } {
+  const cfgDir = join(ctx.home, ".config", "opencode");
+  mkdirSync(cfgDir, { recursive: true });
+  const cfgPath = join(cfgDir, "opencode.json");
+  const original = `${JSON.stringify(
+    {
+      mcp: {
+        fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: true },
+      },
+    },
+    null,
+    2,
+  )}\n`;
+  writeFileSync(cfgPath, original, "utf8");
+  seed(
+    ctx,
+    baseServer({
+      sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+    }),
+  );
+  return { cfgPath, original };
+}
+
+function readEnabled(cfgPath: string): boolean | undefined {
+  const doc = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+    mcp: Record<string, { enabled?: boolean }>;
+  };
+  return doc.mcp.fixture?.enabled;
 }
 
 function seed(ctx: FsContext, server: ServerDef): void {
@@ -445,5 +484,87 @@ describe("slash install/uninstall", () => {
     expect(existsSync(opencodeCmd)).toBe(false);
     expect(existsSync(cursorCmd)).toBe(false);
     expect(existsSync(cursorRule)).toBe(false);
+  });
+});
+
+describe("mute/unmute interactive + --json (two ways)", () => {
+  it("TTY bare mute picks by number and confirms", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath } = seedOpencodeFixture(ctx);
+    const io = memIo({ isTTY: true, readLine: lineReader(["1", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
+    expect(readEnabled(cfgPath)).toBe(false);
+    expect(io.errText()).toContain("[y/N]");
+  });
+
+  it("TTY bare mute cancels on empty answer and on declined confirm", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath, original } = seedOpencodeFixture(ctx);
+    const ioCancel = memIo({ isTTY: true, readLine: lineReader([""]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, ioCancel)).toBe(0);
+    expect(ioCancel.outText()).toContain("Cancelled");
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+
+    const ioDecline = memIo({ isTTY: true, readLine: lineReader(["fixture", "n"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, ioDecline)).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("TTY bare unmute picks from muted servers", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath, original } = seedOpencodeFixture(ctx);
+    expect(await main(["node", "mcp2cli", "mute", "fixture"], ctx, memIo())).toBe(0);
+    const io = memIo({ isTTY: true, readLine: lineReader(["1", "yes"]) });
+    expect(await main(["node", "mcp2cli", "unmute"], ctx, io)).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("non-TTY bare mute/unmute is a usage error, never a prompt", async () => {
+    const { ctx } = makeCtx();
+    seedOpencodeFixture(ctx);
+    const ioMute = memIo();
+    expect(await main(["node", "mcp2cli", "mute"], ctx, ioMute)).toBe(2);
+    expect(ioMute.errText()).toContain("requires a server id");
+    const ioUnmute = memIo();
+    expect(await main(["node", "mcp2cli", "unmute"], ctx, ioUnmute)).toBe(2);
+    expect(ioUnmute.errText()).toContain("requires a server id");
+  });
+
+  it("--json gives structured results for agents/scripts", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath, original } = seedOpencodeFixture(ctx);
+
+    const ioMute = memIo();
+    expect(await main(["node", "mcp2cli", "mute", "fixture", "--json"], ctx, ioMute)).toBe(0);
+    const mutedResult = JSON.parse(ioMute.outText()) as {
+      server: string;
+      status: string;
+      files: { path: string; harness: string; mode: string }[];
+    };
+    expect(mutedResult).toMatchObject({ server: "fixture", status: "muted" });
+    expect(mutedResult.files).toHaveLength(1);
+    expect(mutedResult.files[0]).toMatchObject({ harness: "opencode", mode: "disable-flag" });
+    expect(readEnabled(cfgPath)).toBe(false);
+
+    const ioMuted = memIo();
+    expect(await main(["node", "mcp2cli", "muted", "--json"], ctx, ioMuted)).toBe(0);
+    const mutedList = JSON.parse(ioMuted.outText()) as {
+      muted: { server: string; files: string[] }[];
+    };
+    expect(mutedList.muted).toHaveLength(1);
+    expect(mutedList.muted[0]?.server).toBe("fixture");
+
+    const ioUnmute = memIo();
+    expect(await main(["node", "mcp2cli", "unmute", "fixture", "--json"], ctx, ioUnmute)).toBe(0);
+    expect(JSON.parse(ioUnmute.outText())).toMatchObject({ server: "fixture", status: "unmuted" });
+    expect(readFileSync(cfgPath, "utf8")).toBe(original);
+  });
+
+  it("--json without a server is a usage error (agents must be explicit)", async () => {
+    const { ctx } = makeCtx();
+    seedOpencodeFixture(ctx);
+    const io = memIo({ isTTY: true, readLine: lineReader(["1", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute", "--json"], ctx, io)).toBe(2);
+    expect(io.errText()).toContain("requires a server id");
   });
 });

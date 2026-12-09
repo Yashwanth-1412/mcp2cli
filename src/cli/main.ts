@@ -23,8 +23,15 @@ import {
   runStats,
   runUpdate,
 } from "./commands.js";
-import { runMute, runMuted, runSlash, runUnmute } from "./mute.js";
-import { CliError, defaultIo, err } from "./io.js";
+import {
+  runMute,
+  runMuteInteractive,
+  runMuted,
+  runSlash,
+  runUnmute,
+  runUnmuteInteractive,
+} from "./mute.js";
+import { CliError, defaultIo, err, stdinIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { runServerLevel, runToolCall } from "./toolcall.js";
 
@@ -292,25 +299,50 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
 
   program
     .command("mute")
-    .description("Disable a server's raw MCP entry in harness configs (reversible, originals backed up). The mcp2cli CLI + skill keep working.")
-    .argument("<server>", "Server id")
-    .action(async (server: string) => {
-      programExitCode = await runMute(ctx, io, server);
+    .description("Disable a server's raw MCP entry in harness configs (reversible, originals backed up). The mcp2cli CLI + skill keep working. Without a server on a TTY, pick interactively.")
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
+    .option("--json", "Emit a structured result instead of prose (for agents/scripts)")
+    .action(async (server: string | undefined, options: { json?: boolean }) => {
+      if (server) {
+        programExitCode = await runMute(ctx, io, server, { json: options.json });
+      } else if (options.json) {
+        throw new CliError("mute --json requires a server id. Usage: mcp2cli mute <server> --json", 2);
+      } else if (stdinIsTTY(io)) {
+        programExitCode = await runMuteInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'mute requires a server id (non-interactive). Usage: mcp2cli mute <server> — run "mcp2cli list" to see servers.',
+          2,
+        );
+      }
     });
 
   program
     .command("unmute")
-    .description("Restore a muted server's raw MCP entry in harness configs")
-    .argument("<server>", "Server id")
-    .action(async (server: string) => {
-      programExitCode = await runUnmute(ctx, io, server);
+    .description("Restore a muted server's raw MCP entry in harness configs. Without a server on a TTY, pick interactively.")
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
+    .option("--json", "Emit a structured result instead of prose (for agents/scripts)")
+    .action(async (server: string | undefined, options: { json?: boolean }) => {
+      if (server) {
+        programExitCode = await runUnmute(ctx, io, server, { json: options.json });
+      } else if (options.json) {
+        throw new CliError("unmute --json requires a server id. Usage: mcp2cli unmute <server> --json", 2);
+      } else if (stdinIsTTY(io)) {
+        programExitCode = await runUnmuteInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'unmute requires a server id (non-interactive). Usage: mcp2cli unmute <server> — run "mcp2cli muted" to see muted servers.',
+          2,
+        );
+      }
     });
 
   program
     .command("muted")
     .description("List servers whose raw MCP entry is currently muted")
-    .action(async () => {
-      programExitCode = await runMuted(ctx, io);
+    .option("--json", "Emit a structured result instead of prose (for agents/scripts)")
+    .action(async (options: { json?: boolean }) => {
+      programExitCode = await runMuted(ctx, io, { json: options.json });
     });
 
   program
