@@ -288,7 +288,7 @@ describe("cli integration (fixture server via DirectSpawnBackend)", () => {
     seedRegistry(ctx);
 
     const ioMissing = memIo();
-    expect(await main(["node", "mcp2cli", "doctor", "--offline"], ctx, ioMissing)).toBe(0);
+    expect(await main(["node", "mcp2cli", "doctor", "--offline"], ctx, ioMissing)).toBe(1);
     expect(ioMissing.outText()).toContain("missing-cache");
 
     const ioUpdate = memIo();

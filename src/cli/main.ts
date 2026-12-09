@@ -108,8 +108,9 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
     .command("doctor")
     .description("Check registry, server reachability and schema drift")
     .option("--offline", "Skip live probes; only compare registry against schema cache")
-    .action(async (options: { offline?: boolean }) => {
-      programExitCode = await runDoctor(ctx, io, { offline: options.offline });
+    .option("--json", "Emit structured results as JSON instead of human-readable lines")
+    .action(async (options: { offline?: boolean; json?: boolean }) => {
+      programExitCode = await runDoctor(ctx, io, { offline: options.offline, json: options.json });
     });
 
   program
