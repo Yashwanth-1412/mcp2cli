@@ -1233,6 +1233,166 @@ export async function runRemove(
   return 0;
 }
 
+// --- remove interactive -----------------------------------------------------
+
+/**
+ * Line reader for the interactive remove picker: `io.readLine` when present
+ * (question written to stderr first), else queued `io.stdinText` lines, else
+ * one TTY readline question (mirrors `askYesNo`). With no TTY and no line
+ * source it resolves "" so callers cancel safely instead of blocking.
+ */
+function makeRemoveLineReader(
+  io: CliIo,
+): (question: string) => Promise<string> {
+  let stdinLines: string[] | null = null;
+  let stdinIndex = 0;
+  return async (question: string): Promise<string> => {
+    if (io.readLine) {
+      io.stderr(question);
+      try {
+        return await io.readLine();
+      } catch {
+        return "";
+      }
+    }
+    if (io.stdinText !== undefined) {
+      if (stdinLines === null) stdinLines = io.stdinText.split(/\r?\n/);
+      const line = stdinLines[stdinIndex] ?? "";
+      stdinIndex += 1;
+      return line;
+    }
+    if (!stdinIsTTY(io)) return "";
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      return await new Promise<string>((resolveAnswer) => {
+        rl.question(question, resolveAnswer);
+      });
+    } finally {
+      rl.close();
+    }
+  };
+}
+
+/**
+ * Parse a multi-select answer: tokens split on commas/spaces, each a number,
+ * a range `a-b`, `all`, or an exact server id. Returns the de-duplicated ids
+ * in candidate (listed) order, or the offending token when invalid.
+ */
+function parseRemoveSelection(
+  answer: string,
+  servers: ServerDef[],
+): { ids: string[] } | { invalidToken: string } {
+  const tokens = answer.trim().split(/[\s,]+/).filter(Boolean);
+  const picked = new Set<number>();
+  for (const token of tokens) {
+    if (token.toLowerCase() === "all") {
+      servers.forEach((_server, index) => picked.add(index));
+      continue;
+    }
+    if (/^\d+$/.test(token)) {
+      const index = Number(token) - 1;
+      if (index < 0 || index >= servers.length) return { invalidToken: token };
+      picked.add(index);
+      continue;
+    }
+    const range = /^(\d+)-(\d+)$/.exec(token);
+    if (range) {
+      const start = Number(range[1]) - 1;
+      const end = Number(range[2]) - 1;
+      if (start < 0 || end >= servers.length || start > end) {
+        return { invalidToken: token };
+      }
+      for (let index = start; index <= end; index += 1) picked.add(index);
+      continue;
+    }
+    const byId = servers.findIndex((server) => server.id === token);
+    if (byId >= 0) {
+      picked.add(byId);
+      continue;
+    }
+    return { invalidToken: token };
+  }
+  return { ids: servers.filter((_server, index) => picked.has(index)).map((s) => s.id) };
+}
+
+/**
+ * `mcp2cli remove` with no server on a TTY: numbered multi-select picker
+ * (numbers, ranges, `all`, or exact ids), then a mandatory confirmation
+ * before anything is deleted. Cancelling (empty/q/quit/cancel/EOF, or a
+ * declined confirm) leaves the registry untouched and returns 0.
+ */
+export async function runRemoveInteractive(ctx: FsContext, io: CliIo): Promise<number> {
+  const servers = listServers(loadRegistry(ctx));
+  if (servers.length === 0) {
+    out(io, 'No converted servers yet. Run "mcp2cli init" first.');
+    return 0;
+  }
+  out(io, "Converted servers:");
+  servers.forEach((server, index) => {
+    out(io, `  ${index + 1}) ${server.id}`);
+  });
+
+  const readLine = makeRemoveLineReader(io);
+  let selected: string[] | undefined;
+  for (;;) {
+    const answer = (
+      await readLine(
+        'Remove which server(s)? (numbers, ranges like 1-3, "all", or server names; comma/space separated, Enter to cancel): ',
+      )
+    ).trim();
+    if (!answer || ["q", "quit", "cancel"].includes(answer.toLowerCase())) {
+      out(io, "Cancelled — nothing removed.");
+      return 0;
+    }
+    const parsed = parseRemoveSelection(answer, servers);
+    if ("invalidToken" in parsed) {
+      err(
+        io,
+        `  invalid selection ${JSON.stringify(parsed.invalidToken)} — try numbers, ranges (e.g. 1-3), "all", or a server name above.`,
+      );
+      continue;
+    }
+    if (parsed.ids.length === 0) {
+      out(io, "Cancelled — nothing removed.");
+      return 0;
+    }
+    selected = parsed.ids;
+    break;
+  }
+
+  const ids = selected!;
+  const confirm = await readLine(
+    `Remove ${ids.length} server(s) (${ids.join(", ")})? This deletes registry entries, schema cache and generated skills (harness configs untouched). [y/N] `,
+  );
+  const normalized = confirm.trim().toLowerCase();
+  if (normalized !== "y" && normalized !== "yes") {
+    out(io, "Cancelled — nothing removed.");
+    return 0;
+  }
+
+  const removed: string[] = [];
+  const failed: string[] = [];
+  for (const id of ids) {
+    try {
+      await runRemove(ctx, io, id);
+      removed.push(id);
+    } catch (error) {
+      failed.push(id);
+      err(io, `  failed to remove "${id}": ${shortError(error)}`);
+    }
+  }
+  if (failed.length === 0) {
+    out(io, `Removed ${removed.length} server(s): ${removed.join(", ")}.`);
+    return 0;
+  }
+  out(
+    io,
+    `Removed ${removed.length} of ${ids.length} server(s): ${removed.join(", ") || "(none)"}.`,
+  );
+  err(io, `Failed to remove ${failed.length} server(s): ${failed.join(", ")}.`);
+  return 1;
+}
+
 // --- update -----------------------------------------------------------------
 
 export async function runUpdate(

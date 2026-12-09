@@ -407,28 +407,119 @@ interface PickCandidate {
   label: string;
 }
 
-/** Numbered picker; returns undefined on cancel/EOF. Loops on bad input. */
-async function pickServer(
+/**
+ * Numbered multi-select picker; returns ids in candidate order, or
+ * undefined on cancel/EOF. Loops on bad input.
+ *
+ * Grammar: tokens split on commas/spaces; each token is a 1-indexed
+ * number, an inclusive range like `1-3`, the word `all`, or an exact
+ * server id. Duplicates are removed and the result preserves candidate
+ * order. An invalid token prints an error naming it and re-prompts.
+ */
+async function pickServers(
   io: CliIo,
   candidates: PickCandidate[],
   verb: string,
-): Promise<string | undefined> {
+): Promise<string[] | undefined> {
   candidates.forEach((candidate, index) => {
     out(io, `  ${index + 1}) ${candidate.label}`);
   });
   for (;;) {
     const answer = (
-      await promptLine(io, `${verb} which server? (number or name, Enter to cancel): `)
+      await promptLine(
+        io,
+        `${verb} which servers? (numbers, ranges like 1-3, names, or all; Enter to cancel): `,
+      )
     ).trim();
     if (!answer || ["q", "quit", "cancel"].includes(answer.toLowerCase())) return undefined;
-    if (/^\d+$/.test(answer)) {
-      const picked = candidates[Number(answer) - 1];
-      if (picked) return picked.id;
+    const tokens = answer.split(/[\s,]+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const selected = new Set<string>();
+    let invalidToken: string | undefined;
+    for (const token of tokens) {
+      if (token.toLowerCase() === "all") {
+        for (const candidate of candidates) selected.add(candidate.id);
+        continue;
+      }
+      if (/^\d+$/.test(token)) {
+        const picked = candidates[Number(token) - 1];
+        if (!picked) {
+          invalidToken = token;
+          break;
+        }
+        selected.add(picked.id);
+        continue;
+      }
+      const range = /^(\d+)-(\d+)$/.exec(token);
+      if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        if (start < 1 || start > end || end > candidates.length) {
+          invalidToken = token;
+          break;
+        }
+        for (let index = start; index <= end; index += 1) {
+          selected.add(candidates[index - 1]!.id);
+        }
+        continue;
+      }
+      const byId = candidates.find((c) => c.id === token);
+      if (byId) {
+        selected.add(byId.id);
+        continue;
+      }
+      invalidToken = token;
+      break;
     }
-    const byId = candidates.find((c) => c.id === answer);
-    if (byId) return byId.id;
-    err(io, `  no server matching ${JSON.stringify(answer)} — try a number or name above.`);
+    if (invalidToken !== undefined) {
+      err(
+        io,
+        `  invalid token ${JSON.stringify(invalidToken)} — no server matching it; try numbers, ranges like 1-3, names, or all.`,
+      );
+      continue;
+    }
+    return candidates.filter((c) => selected.has(c.id)).map((c) => c.id);
   }
+}
+
+/**
+ * Apply mute/unmute to each picked id in candidate order, continuing past
+ * per-server failures. Returns 1 if any server failed, else 0.
+ */
+async function applyToPickedServers(
+  io: CliIo,
+  ids: string[],
+  opts: MuteOptions,
+  verb: "mute" | "unmute",
+  pastTense: "Muted" | "Unmuted",
+  runOne: (id: string) => Promise<number>,
+): Promise<number> {
+  const succeeded: string[] = [];
+  const failed: string[] = [];
+  for (const id of ids) {
+    try {
+      const code = await runOne(id);
+      if (code === 0) succeeded.push(id);
+      else failed.push(id);
+    } catch (error) {
+      failed.push(id);
+      const message = error instanceof Error ? error.message : String(error);
+      err(io, `${verb} ${JSON.stringify(id)} failed: ${message}`);
+    }
+  }
+  if (!opts.json) {
+    if (failed.length === 0) {
+      out(io, `${pastTense} ${succeeded.length} server(s): ${succeeded.join(", ")}.`);
+    } else if (succeeded.length === 0) {
+      out(io, `${pastTense} 0 of ${ids.length} server(s) (failed: ${failed.join(", ")}).`);
+    } else {
+      out(
+        io,
+        `${pastTense} ${succeeded.length} of ${ids.length} server(s): ${succeeded.join(", ")} (failed: ${failed.join(", ")}).`,
+      );
+    }
+  }
+  return failed.length > 0 ? 1 : 0;
 }
 
 /** `mcp2cli mute` with no server on a TTY: pick from converted servers, then confirm. */
@@ -447,20 +538,20 @@ export async function runMuteInteractive(
     id: s.id,
     label: `${s.id}${loadManifest(ctx, s.id) ? "  [muted]" : ""}`,
   }));
-  const id = await pickServer(io, candidates, "Mute");
-  if (!id) {
+  const ids = await pickServers(io, candidates, "Mute");
+  if (!ids) {
     out(io, "Cancelled — nothing muted.");
     return 0;
   }
   const confirm = await promptLine(
     io,
-    `Mute ${id}? This disables its raw MCP entry in harness config(s) (reversible). [y/N] `,
+    `Mute ${ids.length} server(s) (${ids.join(", ")})? This disables their raw MCP entries in harness config(s) (reversible). [y/N] `,
   );
   if (!isYesAnswer(confirm)) {
     out(io, "Cancelled — nothing muted.");
     return 0;
   }
-  return runMute(ctx, io, id, opts);
+  return applyToPickedServers(io, ids, opts, "mute", "Muted", (id) => runMute(ctx, io, id, opts));
 }
 
 /** `mcp2cli unmute` with no server on a TTY: pick from muted servers, then confirm. */
@@ -476,20 +567,22 @@ export async function runUnmuteInteractive(
   }
   out(io, "Muted servers:");
   const candidates = servers.map((s) => ({ id: s.id, label: s.id }));
-  const id = await pickServer(io, candidates, "Unmute");
-  if (!id) {
+  const ids = await pickServers(io, candidates, "Unmute");
+  if (!ids) {
     out(io, "Cancelled — nothing unmuted.");
     return 0;
   }
   const confirm = await promptLine(
     io,
-    `Unmute ${id}? Its raw MCP entry is restored in harness config(s). [y/N] `,
+    `Unmute ${ids.length} server(s) (${ids.join(", ")})? Their raw MCP entries are restored in harness config(s). [y/N] `,
   );
   if (!isYesAnswer(confirm)) {
     out(io, "Cancelled — nothing unmuted.");
     return 0;
   }
-  return runUnmute(ctx, io, id, opts);
+  return applyToPickedServers(io, ids, opts, "unmute", "Unmuted", (id) =>
+    runUnmute(ctx, io, id, opts),
+  );
 }
 
 // --- slash command files -----------------------------------------------------

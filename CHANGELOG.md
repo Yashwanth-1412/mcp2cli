@@ -23,9 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `slash install --project` installs the same surfaces at project level
   (`.claude/skills/`, `.opencode/commands/`, `.cursor/…`) for repo-shared
   setup; `mute` acts on global- and project-scope configs alike. Bare
-  `mute`/`unmute` on a TTY opens an interactive server picker (explicit
-  server ids never prompt), and `--json` gives agents/scripts structured
-  results.
+  `mute`/`unmute` on a TTY opens an interactive multi-select picker
+  (numbers, ranges, names, or `all`; explicit server ids never prompt),
+  and `--json` gives agents/scripts structured results. Bare
+  `mcp2cli remove` on a TTY gets the same picker with a mandatory
+  confirm.
   `init` installs these by default (`--no-slash` opts out) and — on a TTY —
   prompts whether to also mute converted servers (default No); `--mute`
   mutes non-interactively, and `--yes` never implies mute.

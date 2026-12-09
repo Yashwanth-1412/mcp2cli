@@ -82,6 +82,45 @@ function readEnabled(cfgPath: string): boolean | undefined {
   return doc.mcp.fixture?.enabled;
 }
 
+/** Seed two opencode fixture servers in one config; returns its config path. */
+function seedTwoOpencodeFixture(ctx: FsContext): { cfgPath: string; original: string } {
+  const cfgDir = join(ctx.home, ".config", "opencode");
+  mkdirSync(cfgDir, { recursive: true });
+  const cfgPath = join(cfgDir, "opencode.json");
+  const original = `${JSON.stringify(
+    {
+      mcp: {
+        fixture: { type: "local", command: ["npx", "tsx", "server.ts"], enabled: true },
+        other: { type: "local", command: ["other"], enabled: true },
+      },
+    },
+    null,
+    2,
+  )}\n`;
+  writeFileSync(cfgPath, original, "utf8");
+  saveRegistry(ctx, {
+    version: 1,
+    servers: [
+      baseServer({
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "fixture", scope: "global" }],
+      }),
+      baseServer({
+        id: "other",
+        name: "other",
+        sourceRefs: [{ harness: "opencode", path: cfgPath, key: "other", scope: "global" }],
+      }),
+    ],
+  });
+  return { cfgPath, original };
+}
+
+function readEnabledFor(cfgPath: string, key: string): boolean | undefined {
+  const doc = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+    mcp: Record<string, { enabled?: boolean }>;
+  };
+  return doc.mcp[key]?.enabled;
+}
+
 function seed(ctx: FsContext, server: ServerDef): void {
   saveRegistry(ctx, { version: 1, servers: [server] });
 }
@@ -566,5 +605,37 @@ describe("mute/unmute interactive + --json (two ways)", () => {
     const io = memIo({ isTTY: true, readLine: lineReader(["1", "y"]) });
     expect(await main(["node", "mcp2cli", "mute", "--json"], ctx, io)).toBe(2);
     expect(io.errText()).toContain("requires a server id");
+  });
+
+  it("TTY bare mute multi-selects via range 1-2", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath } = seedTwoOpencodeFixture(ctx);
+    const io = memIo({ isTTY: true, readLine: lineReader(["1-2", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
+    expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
+    expect(readEnabledFor(cfgPath, "other")).toBe(false);
+    expect(io.errText()).toContain("Mute which servers?");
+    expect(io.errText()).toContain("Mute 2 server(s) (fixture, other)?");
+    expect(io.errText()).toContain("[y/N]");
+    expect(io.outText()).toContain("Muted 2 server(s): fixture, other.");
+  });
+
+  it("TTY bare mute multi-selects via the all token", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath } = seedTwoOpencodeFixture(ctx);
+    const io = memIo({ isTTY: true, readLine: lineReader(["all", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
+    expect(readEnabledFor(cfgPath, "fixture")).toBe(false);
+    expect(readEnabledFor(cfgPath, "other")).toBe(false);
+  });
+
+  it("TTY bare mute re-prompts on an invalid token, then succeeds", async () => {
+    const { ctx } = makeCtx();
+    const { cfgPath } = seedOpencodeFixture(ctx);
+    const io = memIo({ isTTY: true, readLine: lineReader(["bogus", "1", "y"]) });
+    expect(await main(["node", "mcp2cli", "mute"], ctx, io)).toBe(0);
+    expect(io.errText()).toContain("bogus");
+    expect(io.errText().split("Mute which servers?").length - 1).toBe(2);
+    expect(readEnabled(cfgPath)).toBe(false);
   });
 });

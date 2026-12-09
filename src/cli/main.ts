@@ -18,6 +18,7 @@ import {
   runLogin,
   runLogout,
   runRemove,
+  runRemoveInteractive,
   runScan,
   runSearch,
   runStats,
@@ -153,10 +154,19 @@ export function buildProgram(ctx: FsContext, io: CliIo): Command {
 
   program
     .command("remove")
-    .description("Remove a converted server (registry entry, cache, generated skills). Original harness configs are never touched")
-    .argument("<server>", "Server id")
-    .action(async (server: string) => {
-      programExitCode = await runRemove(ctx, io, server);
+    .description("Remove converted server(s) (registry entry, cache, generated skills). Original harness configs are never touched. Without a server on a TTY, pick interactively")
+    .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
+    .action(async (server: string | undefined) => {
+      if (server) {
+        programExitCode = await runRemove(ctx, io, server);
+      } else if (stdinIsTTY(io)) {
+        programExitCode = await runRemoveInteractive(ctx, io);
+      } else {
+        throw new CliError(
+          'remove requires a server id (non-interactive). Usage: mcp2cli remove <server> — run "mcp2cli list" to see converted servers.',
+          2,
+        );
+      }
     });
 
   program
