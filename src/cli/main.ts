@@ -1,15 +1,33 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { readFileSync } from "node:fs";
+import { defaultFsContext } from "../core/paths.js";
+import type { FsContext } from "../core/types.js";
+import { getServer, loadRegistry } from "../registry/registry.js";
+import { loadSchemaCache } from "../schema/cache.js";
+import {
+  TOP_COMMANDS,
+  runAlias,
+  runDoctor,
+  runInit,
+  runList,
+  runRemove,
+  runScan,
+  runStats,
+  runUpdate,
+} from "./commands.js";
+import { CliError, defaultIo, err } from "./io.js";
+import type { CliIo } from "./io.js";
+import { runServerLevel, runToolCall } from "./toolcall.js";
 
 /**
  * CLI entrypoint.
  *
- * Top-level commands (init/list/doctor/stats/remove/update/alias) are
- * wired by the integration step once the adapter, schema, runtime,
- * skills and stats modules land. Per-server tool commands are generated
- * dynamically from the cached schema at startup (see integration notes
- * in docs/PLAN.md) — they are intentionally NOT hard-coded here yet.
+ * `main()` is the testable entry: it takes an explicit argv / FsContext /
+ * CliIo and returns a process exit code without calling `process.exit`.
+ * Dynamic `<server> <tool>` routing runs BEFORE commander so registry ids
+ * win over static command names; when the first positional is not a server
+ * id, static top-level commands (commander) handle it.
  */
 const VERSION = (() => {
   try {
@@ -22,15 +40,16 @@ const VERSION = (() => {
   }
 })();
 
-function notWired(name: string): void {
-  process.stderr.write(
-    `mcp2cli: '${name}' is not wired yet (foundation scaffold). ` +
-      `Run with --help to see planned commands.\n`,
-  );
-  process.exitCode = 2;
-}
+const RESERVED_AND_BUILTIN = new Set<string>([
+  ...TOP_COMMANDS,
+  "help",
+  "--help",
+  "-h",
+  "--version",
+  "-V",
+]);
 
-export function buildProgram(): Command {
+export function buildProgram(ctx: FsContext, io: CliIo): Command {
   const program = new Command();
   program
     .name("mcp2cli")
@@ -38,27 +57,43 @@ export function buildProgram(): Command {
       "Convert MCP servers you already have configured into pipe-friendly " +
         "CLIs and agent skills — zero context tax, zero config rewrites.",
     )
-    .version(VERSION);
+    .version(VERSION)
+    .configureOutput({
+      writeOut: (text: string) => io.stdout(text),
+      writeErr: (text: string) => io.stderr(text),
+    })
+    .exitOverride()
+    .showHelpAfterError();
 
   program
     .command("init")
     .description("Scan Claude/Cursor/Codex/OpenCode configs and convert every MCP server found")
-    .action(() => notWired("init"));
+    .option("--yes", "Probe project-scope stdio servers without prompting")
+    .action(async (options: { yes?: boolean }) => {
+      programExitCode = await runInit(ctx, io, { yes: options.yes });
+    });
 
   program
     .command("scan")
     .description("List MCP servers found in existing harness configs (read-only, secrets redacted)")
-    .action(() => notWired("scan"));
+    .action(async () => {
+      programExitCode = await runScan(ctx, io);
+    });
 
   program
     .command("list")
     .description("List converted servers and their tools")
-    .action(() => notWired("list"));
+    .action(async () => {
+      programExitCode = await runList(ctx, io);
+    });
 
   program
     .command("doctor")
     .description("Check registry, server reachability and schema drift")
-    .action(() => notWired("doctor"));
+    .option("--offline", "Skip live probes; only compare registry against schema cache")
+    .action(async (options: { offline?: boolean }) => {
+      programExitCode = await runDoctor(ctx, io, { offline: options.offline });
+    });
 
   program
     .command("stats")
@@ -66,33 +101,155 @@ export function buildProgram(): Command {
     .option("--server <id>", "Only show stats for one server")
     .option("--json", "Emit aggregated stats as JSON")
     .option("--reset", "Delete all recorded stats")
-    .action(() => notWired("stats"));
+    .action(async (options: { server?: string; json?: boolean; reset?: boolean }) => {
+      programExitCode = await runStats(ctx, io, options);
+    });
 
   program
     .command("remove")
     .description("Remove a converted server (registry entry, cache, generated skills). Original harness configs are never touched")
     .argument("<server>", "Server id")
-    .action(() => notWired("remove"));
+    .action(async (server: string) => {
+      programExitCode = await runRemove(ctx, io, server);
+    });
 
   program
     .command("update")
     .description("Re-probe a server, refresh its cached schema and regenerate its skill if tools changed")
     .argument("[server]", "Server id (omit for all)")
-    .action(() => notWired("update"));
+    .action(async (server?: string) => {
+      programExitCode = await runUpdate(ctx, io, server);
+    });
 
   program
     .command("alias")
     .description("Create a short per-server wrapper shim, e.g. `gitlab <tool>`")
     .argument("<server>", "Server id")
     .argument("[shortName]", "Short name (defaults to <server>)")
-    .action(() => notWired("alias"));
+    .action(async (server: string, shortName?: string) => {
+      programExitCode = await runAlias(ctx, io, server, shortName);
+    });
 
   return program;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  buildProgram().parseAsync(process.argv).catch((err: unknown) => {
-    process.stderr.write(`mcp2cli: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exitCode = 1;
-  });
+// Set by commander action handlers; read by main() after parseAsync.
+let programExitCode = 0;
+
+/**
+ * Run the CLI. Returns the process exit code (never calls `process.exit`;
+ * the bin guard at the bottom applies it).
+ */
+export async function main(
+  argv: string[] = process.argv,
+  ctx: FsContext = defaultFsContext(),
+  io: CliIo = defaultIo(),
+): Promise<number> {
+  programExitCode = 0;
+  const positionals = argv.slice(2);
+
+  // --- dynamic `<server> <tool>` routing (runs before commander) ------------
+  const [first, second, ...rest] = positionals;
+  if (first !== undefined && !first.startsWith("-")) {
+    const registry = loadRegistry(ctx);
+    const server = getServer(registry, first);
+    if (server) {
+      const isReserved = RESERVED_AND_BUILTIN.has(first);
+      if (!isReserved) {
+        try {
+          if (second === undefined || second.startsWith("-") || isServerFlag(second)) {
+            return await runServerLevel(ctx, io, server, second === undefined ? [] : [second, ...rest]);
+          }
+          return await runToolCall(ctx, io, server, second, rest);
+        } catch (error) {
+          return cliErrorToExit(io, error);
+        }
+      }
+      // Reserved-name collision: the tool namespace still works when the
+      // second positional names a known tool of that server.
+      if (second !== undefined && !second.startsWith("-")) {
+        const cache = loadSchemaCache(ctx, server.id);
+        if (cache?.tools.some((tool) => tool.name === second)) {
+          try {
+            return await runToolCall(ctx, io, server, second, rest);
+          } catch (error) {
+            return cliErrorToExit(io, error);
+          }
+        }
+      }
+    } else if (!RESERVED_AND_BUILTIN.has(first)) {
+      err(
+        io,
+        `mcp2cli: unknown server "${first}". Run "mcp2cli list" to see converted servers, or "mcp2cli scan" to discover harness configs.`,
+      );
+      return 1;
+    }
+  }
+
+  // --- static commands (commander) ------------------------------------------
+  const program = buildProgram(ctx, io);
+  try {
+    await program.parseAsync(argv);
+    return programExitCode;
+  } catch (error) {
+    return commanderErrorToExit(io, error);
+  }
+}
+
+function isServerFlag(token: string): boolean {
+  return token === "--list" || token === "--search" || token === "--help" || token === "-h";
+}
+
+function cliErrorToExit(io: CliIo, error: unknown): number {
+  if (error instanceof CliError) {
+    err(io, error.message.startsWith("mcp2cli:") ? error.message : `mcp2cli: ${error.message}`);
+    return error.exitCode;
+  }
+  err(io, `mcp2cli: ${error instanceof Error ? error.message : String(error)}`);
+  return 1;
+}
+
+function commanderErrorToExit(io: CliIo, error: unknown): number {
+  // commander with exitOverride() throws CommanderError instead of exiting.
+  const code = (error as { code?: string }).code;
+  const exitCode = (error as { exitCode?: number }).exitCode;
+  if (
+    code === "commander.helpDisplayed" ||
+    code === "commander.version" ||
+    code === "commander.help"
+  ) {
+    return 0;
+  }
+  if (code === "commander.missingArgument" || code === "commander.unknownOption") {
+    if (error instanceof Error && error.message) err(io, error.message);
+    return 2;
+  }
+  if (error instanceof CliError) return cliErrorToExit(io, error);
+  if (
+    code?.startsWith("commander.") &&
+    error instanceof Error &&
+    error.message
+  ) {
+    err(io, error.message);
+    return typeof exitCode === "number" ? exitCode : 1;
+  }
+  err(io, `mcp2cli: ${error instanceof Error ? error.message : String(error)}`);
+  return 1;
+}
+
+const invokedAsMain =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === `file://${process.argv[1]}`;
+
+if (invokedAsMain) {
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(
+        `mcp2cli: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    });
 }

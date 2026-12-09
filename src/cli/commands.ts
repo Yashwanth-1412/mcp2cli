@@ -1,0 +1,512 @@
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { DirectSpawnBackend } from "../client/directSpawn.js";
+import { skillsStoreDir, statsPath } from "../core/paths.js";
+import type { FsContext } from "../core/types.js";
+import type { DiscoveredServer } from "../core/types.js";
+import {
+  fingerprint,
+  getServer,
+  listServers,
+  loadRegistry,
+  mergeDiscovered,
+  removeServer,
+  saveRegistry,
+  upsertServer,
+} from "../registry/registry.js";
+import type { Registry } from "../registry/registry.js";
+import type { ServerDef } from "../core/types.js";
+import {
+  loadSchemaCache,
+  removeSchemaCache,
+  saveSchemaCache,
+  schemaHash,
+} from "../schema/cache.js";
+import { aggregate, readEvents, resetStats } from "../stats/stats.js";
+import { discoverServers, formatTable } from "./discover.js";
+import type { DiscoveredWithFile } from "./discover.js";
+import { serverWithExpandedEnv } from "./toolcall.js";
+import { CliError, err, out, stdinIsTTY } from "./io.js";
+import type { CliIo } from "./io.js";
+import { removeSkillFiles, writeSkillFiles } from "./skillwrite.js";
+
+/**
+ * Static top-level commands: scan / init / list / doctor / stats /
+ * remove / update / alias. All take an explicit FsContext + CliIo so tests
+ * can inject temp dirs and capture output; nothing here reads
+ * `process.env.HOME` except via `ctx`.
+ */
+
+/** Built-in command names (dynamic `<server> <tool>` routing yields to these). */
+export const TOP_COMMANDS = [
+  "init",
+  "scan",
+  "list",
+  "doctor",
+  "stats",
+  "remove",
+  "update",
+  "alias",
+] as const;
+
+/** Warn when a registry id collides with a built-in command name. */
+export function reservedNameWarnings(registry: { servers: ServerDef[] }): string[] {
+  const reserved = new Set<string>(TOP_COMMANDS as readonly string[]);
+  return registry.servers
+    .filter((server) => reserved.has(server.id))
+    .map(
+      (server) =>
+        `warning: server id "${server.id}" collides with a built-in command; ` +
+        `the tool namespace still works via \`mcp2cli ${server.id} <tool>\` (dynamic routing runs first)`,
+    );
+}
+
+function shortError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const firstLine = message.split("\n", 1)[0] ?? message;
+  // Never echo env values: backend errors already exclude them; belt-and-braces
+  // truncation keeps tables readable.
+  return firstLine.length > 120 ? `${firstLine.slice(0, 117)}…` : firstLine;
+}
+
+function describeTransport(server: DiscoveredServer): string {
+  return server.displaySummary;
+}
+
+export function printDiscovered(io: CliIo, discovered: DiscoveredWithFile[]): void {
+  if (discovered.length === 0) {
+    out(io, "No MCP servers found in harness configs.");
+    out(io, "Checked Claude Code, Cursor, Codex and OpenCode config locations.");
+    return;
+  }
+  out(io, `Found ${discovered.length} MCP server${discovered.length === 1 ? "" : "s"}:`);
+  const rows = discovered.map((server) => [
+    server.name,
+    server.source.harness,
+    server.source.scope,
+    server.enabled ? "enabled" : "disabled",
+    describeTransport(server),
+  ]);
+  io.stdout(
+    `${formatTable(["server", "harness", "scope", "status", "summary"], rows)}\n`,
+  );
+}
+
+// --- scan -------------------------------------------------------------------
+
+export async function runScan(ctx: FsContext, io: CliIo): Promise<number> {
+  const discovered = discoverServers(ctx);
+  printDiscovered(io, discovered);
+  return 0;
+}
+
+// --- init -------------------------------------------------------------------
+
+export interface InitOptions {
+  yes?: boolean;
+}
+
+async function askYesNo(io: CliIo, question: string): Promise<boolean> {
+  if (io.stdinText !== undefined) {
+    const answer = io.stdinText.split(/\r?\n/, 1)[0]?.trim().toLowerCase();
+    return answer === "y" || answer === "yes";
+  }
+  if (!stdinIsTTY(io)) return false;
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await new Promise<string>((resolveAnswer) => {
+      rl.question(`${question} [y/N] `, resolveAnswer);
+    });
+    const normalized = answer.trim().toLowerCase();
+    return normalized === "y" || normalized === "yes";
+  } finally {
+    rl.close();
+  }
+}
+
+export async function runInit(
+  ctx: FsContext,
+  io: CliIo,
+  opts: InitOptions = {},
+): Promise<number> {
+  const discovered = discoverServers(ctx);
+  printDiscovered(io, discovered);
+  if (discovered.length === 0) return 1;
+
+  // SAFETY: project-scope stdio servers execute local commands — probe them
+  // only with explicit consent.
+  const projectStdio = discovered.filter(
+    (server) => server.source.scope === "project" && server.transport.kind === "stdio",
+  );
+  let skipped: DiscoveredWithFile[] = [];
+  let eligible = discovered;
+  if (projectStdio.length > 0 && !opts.yes) {
+    const proceed = stdinIsTTY(io)
+      ? await askYesNo(
+          io,
+          `Probe ${projectStdio.length} project-scope stdio server${projectStdio.length === 1 ? "" : "s"}? Processes will be spawned`,
+        )
+      : false;
+    if (!proceed) {
+      skipped = projectStdio;
+      eligible = discovered.filter((server) => !projectStdio.includes(server));
+      if (!stdinIsTTY(io)) {
+        out(
+          io,
+          `Skipping ${projectStdio.length} project-scope stdio server${projectStdio.length === 1 ? "" : "s"} ` +
+            `(non-TTY, no --yes; re-run with --yes to include them).`,
+        );
+      } else {
+        out(io, `Skipping ${projectStdio.length} project-scope stdio server(s) (declined).`);
+      }
+    }
+  }
+
+  const backend = new DirectSpawnBackend();
+  const probed: { server: DiscoveredServer; tools: Awaited<ReturnType<DirectSpawnBackend["listTools"]>> }[] = [];
+  const failed: { server: DiscoveredServer; error: string }[] = [];
+  try {
+    for (const server of eligible) {
+      try {
+        const tools = await backend.listTools(
+          serverWithExpandedEnv(
+            {
+              id: server.name,
+              name: server.name,
+              transport: server.transport,
+              enabled: server.enabled,
+              sourceRefs: [server.source],
+              fingerprint: "",
+            },
+            ctx,
+          ),
+        );
+        probed.push({ server, tools });
+      } catch (error) {
+        failed.push({ server, error: shortError(error) });
+      }
+    }
+  } finally {
+    await backend.dispose();
+  }
+
+  const merged = mergeDiscovered(probed.map((entry) => entry.server));
+  const toolsByFingerprint = new Map<string, typeof probed[number]["tools"]>();
+  for (const entry of probed) {
+    toolsByFingerprint.set(fingerprint(entry.server.transport), entry.tools);
+  }
+
+  const registry = loadRegistry(ctx);
+  for (const server of merged) {
+    upsertServer(registry, server);
+  }
+  saveRegistry(ctx, registry);
+
+  for (const server of merged) {
+    const tools = toolsByFingerprint.get(server.fingerprint) ?? [];
+    saveSchemaCache(ctx, server.id, tools);
+    writeSkillFiles(ctx, server, tools);
+  }
+
+  for (const warning of reservedNameWarnings(registry)) {
+    err(io, warning);
+  }
+
+  out(io, "");
+  out(
+    io,
+    `Converted ${merged.length} server${merged.length === 1 ? "" : "s"}: ${merged.map((server) => server.id).join(", ") || "(none)"}`,
+  );
+  for (const entry of failed) {
+    err(io, `  failed: ${entry.server.name} — ${entry.error}`);
+  }
+  for (const server of skipped) {
+    out(io, `  skipped: ${server.name} (project-scope stdio, no --yes)`);
+  }
+  if (merged.length > 0) {
+    const first = merged[0]!;
+    const firstTools = toolsByFingerprint.get(first.fingerprint) ?? [];
+    const firstTool = firstTools[0]?.name ?? "<tool>";
+    out(io, "");
+    out(io, "Next steps:");
+    out(io, `  mcp2cli ${first.id} --list`);
+    out(io, `  mcp2cli ${first.id} ${firstTool} --help`);
+    out(io, `  Skills written to ${skillsStoreDir(ctx)}/${first.id}/ (+ agent copy at .agents/skills/${first.id}/)`);
+  }
+  return merged.length > 0 ? 0 : 1;
+}
+
+// --- list -------------------------------------------------------------------
+
+export async function runList(ctx: FsContext, io: CliIo): Promise<number> {
+  const registry = loadRegistry(ctx);
+  const servers = listServers(registry);
+  if (servers.length === 0) {
+    out(io, 'No converted servers yet. Run "mcp2cli init" to convert harness configs.');
+    return 0;
+  }
+  for (const warning of reservedNameWarnings(registry)) {
+    err(io, warning);
+  }
+  for (const server of servers) {
+    const cache = loadSchemaCache(ctx, server.id);
+    if (!cache) {
+      out(io, `${server.id} — (no schema cache; run "mcp2cli update")`);
+      continue;
+    }
+    const names = cache.tools.map((tool) => tool.name).join(", ");
+    out(io, `${server.id} — ${cache.tools.length} tool${cache.tools.length === 1 ? "" : "s"}: ${names}`);
+  }
+  return 0;
+}
+
+// --- doctor -----------------------------------------------------------------
+
+export interface DoctorOptions {
+  offline?: boolean;
+}
+
+export async function runDoctor(
+  ctx: FsContext,
+  io: CliIo,
+  opts: DoctorOptions = {},
+): Promise<number> {
+  const registry: Registry = loadRegistry(ctx);
+  const servers = listServers(registry);
+  if (servers.length === 0) {
+    out(io, 'No converted servers yet. Run "mcp2cli init" first.');
+    return 0;
+  }
+  for (const warning of reservedNameWarnings(registry)) {
+    err(io, warning);
+  }
+  const rows: string[][] = [];
+  const backend = new DirectSpawnBackend();
+  try {
+    for (const server of servers) {
+      const cache = loadSchemaCache(ctx, server.id);
+      if (opts.offline) {
+        rows.push([
+          server.id,
+          cache ? "ok" : "missing-cache",
+          cache
+            ? `offline; ${cache.tools.length} cached tool(s)`
+            : "no schema cache; re-run online or use update",
+        ]);
+        continue;
+      }
+      let live: Awaited<ReturnType<DirectSpawnBackend["listTools"]>>;
+      try {
+        live = await backend.listTools(serverWithExpandedEnv(server, ctx));
+      } catch (error) {
+        rows.push([server.id, "unreachable", shortError(error)]);
+        continue;
+      }
+      if (!cache) {
+        rows.push([server.id, "missing-cache", `${live.length} live tool(s); run update`]);
+        continue;
+      }
+      rows.push(
+        schemaHash(live) === cache.schemaHash
+          ? [server.id, "ok", `${live.length} tool(s), cache fresh`]
+          : [server.id, "stale", `live differs from cache; run "mcp2cli update ${server.id}"`],
+      );
+    }
+  } finally {
+    await backend.dispose();
+  }
+  io.stdout(`${formatTable(["server", "status", "detail"], rows)}\n`);
+  return 0;
+}
+
+// --- stats ------------------------------------------------------------------
+
+export interface StatsOptions {
+  server?: string;
+  json?: boolean;
+  reset?: boolean;
+}
+
+export async function runStats(
+  ctx: FsContext,
+  io: CliIo,
+  opts: StatsOptions = {},
+): Promise<number> {
+  const file = statsPath(ctx);
+  if (opts.reset) {
+    await resetStats(file);
+    out(io, "Stats cleared.");
+    return 0;
+  }
+  const events = (await readEvents(file)).filter(
+    (event) => !opts.server || event.serverId === opts.server,
+  );
+  const agg = aggregate(events);
+  if (opts.json) {
+    io.stdout(`${JSON.stringify(agg, null, 2)}\n`);
+    return 0;
+  }
+  if (agg.generatedFrom === 0) {
+    out(
+      io,
+      opts.server
+        ? `No usage recorded for server "${opts.server}".`
+        : "No usage recorded yet.",
+    );
+    return 0;
+  }
+  const serverRows = Object.entries(agg.servers).map(([id, bucket]) => [
+    id,
+    String(bucket.calls),
+    String(bucket.okCalls),
+    String(bucket.errorCalls),
+    String(bucket.errorRate),
+    String(bucket.p50DurationMs),
+    String(bucket.truncated),
+    bucket.lastUsed ?? "-",
+  ]);
+  io.stdout(
+    `${formatTable(
+      ["server", "calls", "ok", "errors", "err-rate", "p50-ms", "trunc", "last-used"],
+      serverRows,
+    )}\n`,
+  );
+  const toolRows = Object.entries(agg.tools).map(([id, bucket]) => [
+    id,
+    String(bucket.calls),
+    String(bucket.okCalls),
+    String(bucket.errorCalls),
+    String(bucket.p50DurationMs),
+  ]);
+  io.stdout(
+    `\n${formatTable(["tool", "calls", "ok", "errors", "p50-ms"], toolRows)}\n`,
+  );
+  return 0;
+}
+
+// --- remove -----------------------------------------------------------------
+
+export async function runRemove(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+): Promise<number> {
+  const registry = loadRegistry(ctx);
+  if (!getServer(registry, serverId)) {
+    throw new CliError(
+      `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+      1,
+    );
+  }
+  removeServer(registry, serverId);
+  saveRegistry(ctx, registry);
+  removeSchemaCache(ctx, serverId);
+  removeSkillFiles(ctx, serverId);
+  out(
+    io,
+    `Removed server "${serverId}" (registry entry, schema cache, generated skills). Original harness configs were not touched.`,
+  );
+  return 0;
+}
+
+// --- update -----------------------------------------------------------------
+
+export async function runUpdate(
+  ctx: FsContext,
+  io: CliIo,
+  serverId?: string,
+): Promise<number> {
+  const registry = loadRegistry(ctx);
+  let targets = listServers(registry);
+  if (serverId) {
+    const found = getServer(registry, serverId);
+    if (!found) {
+      throw new CliError(
+        `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+        1,
+      );
+    }
+    targets = [found];
+  }
+  if (targets.length === 0) {
+    out(io, 'No converted servers yet. Run "mcp2cli init" first.');
+    return 0;
+  }
+  const backend = new DirectSpawnBackend();
+  let failures = 0;
+  try {
+    for (const server of targets) {
+      let live: Awaited<ReturnType<DirectSpawnBackend["listTools"]>>;
+      try {
+        live = await backend.listTools(serverWithExpandedEnv(server, ctx));
+      } catch (error) {
+        failures += 1;
+        err(io, `${server.id}: unreachable — ${shortError(error)}`);
+        continue;
+      }
+      const previous = loadSchemaCache(ctx, server.id);
+      if (previous && schemaHash(live) === previous.schemaHash) {
+        out(io, `${server.id}: unchanged (${live.length} tool(s))`);
+        continue;
+      }
+      saveSchemaCache(ctx, server.id, live);
+      writeSkillFiles(ctx, server, live);
+      out(io, `${server.id}: updated (${live.length} tool(s))`);
+    }
+  } finally {
+    await backend.dispose();
+  }
+  return failures === 0 ? 0 : 1;
+}
+
+// --- alias ------------------------------------------------------------------
+
+function resolveBinary(): string {
+  const invoked = process.argv[1];
+  if (invoked && (invoked.includes("/") || invoked.includes("\\"))) {
+    return resolve(invoked);
+  }
+  return "mcp2cli";
+}
+
+export async function runAlias(
+  ctx: FsContext,
+  io: CliIo,
+  serverId: string,
+  shortName?: string,
+): Promise<number> {
+  const registry = loadRegistry(ctx);
+  if (!getServer(registry, serverId)) {
+    throw new CliError(
+      `unknown server "${serverId}". Run "mcp2cli list" to see converted servers.`,
+      1,
+    );
+  }
+  const short = shortName ?? serverId;
+  if (short.includes("/") || short.includes("\\") || short === "") {
+    throw new CliError(`invalid alias name ${JSON.stringify(short)}`);
+  }
+  const bin = resolveBinary();
+  const binDir = join(ctx.home, ".local", "bin");
+  mkdirSync(binDir, { recursive: true, mode: 0o755 });
+  const shimPath = join(binDir, short);
+  writeFileSync(shimPath, `#!/bin/sh\nexec "${bin}" "${serverId}" "$@"\n`, {
+    mode: 0o755,
+  });
+  try {
+    chmodSync(shimPath, 0o755);
+  } catch {
+    // Non-fatal (e.g. Windows/FAT semantics); the shebang shim still exists.
+  }
+  if (ctx.platform === "win32") {
+    writeFileSync(shimPath + ".cmd", `@echo off\r\n"${bin}" "${serverId}" %*\r\n`, "utf8");
+    out(io, `Wrote Windows shim ${shimPath}.cmd as well (POSIX sh shim at ${shimPath}).`);
+  }
+  out(io, `Alias created: ${shimPath} -> mcp2cli ${serverId}`);
+  const pathEntries = (ctx.env.PATH ?? "").split(delimiter);
+  if (!pathEntries.includes(binDir)) {
+    err(io, `warning: ${binDir} is not on PATH; add it to use "${short}" directly.`);
+  }
+  return 0;
+}
