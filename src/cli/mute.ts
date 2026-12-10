@@ -19,6 +19,7 @@ import { installServerSkill } from "../skills/install.js";
 import type { FsContext, ServerDef } from "../core/types.js";
 import { CliError, err, out, type CliIo } from "./io.js";
 import { createPrompt, type PickCandidate, type PickGroup } from "./prompt.js";
+import { fuzzySuggestions } from "./toolargs.js";
 
 /**
  * Mute/unmute: disable a server's raw MCP entry in its harness config so
@@ -793,8 +794,10 @@ export async function runSlash(
   opts: SlashOptions = {},
 ): Promise<number> {
   if (action !== "install" && action !== "uninstall") {
+    const suggestions = fuzzySuggestions(action, ["install", "uninstall"]);
+    const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
     throw new CliError(
-      `unknown slash action ${JSON.stringify(action)}: expected install|uninstall`,
+      `unknown slash action ${JSON.stringify(action)}: expected install|uninstall.${hint}`,
       2,
     );
   }

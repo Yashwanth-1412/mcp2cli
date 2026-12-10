@@ -5,6 +5,61 @@ import type { ToolDef } from "../core/types.js";
 import { CliError } from "./io.js";
 
 /**
+ * Levenshtein edit distance (case-insensitive). Small two-row DP, no
+ * dependency — used for "did you mean" suggestions on unknown
+ * server/tool/flag/action names.
+ */
+export function levenshteinDistance(a: string, b: string): number {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  if (left === right) return 0;
+  if (left.length === 0) return right.length;
+  if (right.length === 0) return left.length;
+  let previous = Array.from({ length: right.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j++) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      current.push(
+        Math.min(
+          current[j - 1]! + 1, // insertion
+          previous[j]! + 1, // deletion
+          previous[j - 1]! + cost, // substitution / match
+        ),
+      );
+    }
+    previous = current;
+  }
+  return previous[right.length]!;
+}
+
+/**
+ * Closest-name suggestions for `input`: candidates within edit distance 2
+ * (candidate length <= 6) or 3 (longer candidates), at most 3 results,
+ * sorted by distance then alphabetically. Duplicates are ignored.
+ */
+export function fuzzySuggestions(
+  input: string,
+  candidates: readonly string[],
+  maxSuggestions = 3,
+): string[] {
+  const seen = new Set<string>();
+  const scored: { name: string; distance: number }[] = [];
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    const distance = levenshteinDistance(input, candidate);
+    const threshold = candidate.length <= 6 ? 2 : 3;
+    if (distance <= threshold) scored.push({ name: candidate, distance });
+  }
+  scored.sort(
+    (x, y) =>
+      x.distance - y.distance || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0),
+  );
+  return scored.slice(0, Math.max(0, maxSuggestions)).map((entry) => entry.name);
+}
+
+/**
  * Manual flag parser for dynamic `<server> <tool>` calls.
  *
  * Design decision: this path deliberately does NOT use commander. Per-tool
@@ -359,7 +414,18 @@ export function parseToolArgs(
       i += 1;
       continue;
     }
-    throw new CliError(`unknown flag ${name} (see \`--help\`)`);
+    const knownFlags = [
+      ...byFlag.keys(),
+      ...negations.keys(),
+      "--req-json",
+      "--stdin",
+      ...OUTPUT_OPTION_NAMES.filter((opt) => !shadowed.has(opt)).map((opt) => `--${opt}`),
+      ...(shadowed.has("format") ? ["--output-format"] : []),
+    ];
+    const suggestions = fuzzySuggestions(name, knownFlags);
+    const suggestionText =
+      suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
+    throw new CliError(`unknown flag ${name} (see \`--help\`).${suggestionText}`);
   }
 
   // --- JSON blobs -----------------------------------------------------------
@@ -534,7 +600,8 @@ export function serverHelpText(
 ): string {
   const lines = [
     `Usage: mcp2cli ${serverId} <tool> [options]`,
-    `       mcp2cli ${serverId} --list | --search <query>`,
+    `       mcp2cli ${serverId} --list [--verbose] [--limit <n>] [--json]`,
+    `       mcp2cli ${serverId} --search <query> [--json]`,
     `       mcp2cli ${serverId} resources [templates | <uri>]`,
     `       mcp2cli ${serverId} prompts [<name> [--arg k=v ...]]`,
     "",
@@ -543,7 +610,12 @@ export function serverHelpText(
   ];
   const sortedTools = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const tool of sortedTools.slice(0, 25)) {
-    lines.push(`  ${tool.name}${tool.description ? ` — ${tool.description}` : ""}`);
+    const desc = !tool.description
+      ? ""
+      : tool.description.length > 80
+        ? ` — ${tool.description.slice(0, 79)}…`
+        : ` — ${tool.description}`;
+    lines.push(`  ${tool.name}${desc}`);
   }
   if (sortedTools.length > 25) {
     lines.push(

@@ -92,6 +92,21 @@ export function stderrIsTTY(io: CliIo): boolean {
   return io.isTTY ?? process.stderr.isTTY ?? false;
 }
 
+/**
+ * Whether stdout should emit ANSI escape sequences (e.g. OSC 8 hyperlinks).
+ * Respects `NO_COLOR` (any non-empty value, per https://no-color.org/) and
+ * `TERM=dumb`, and requires stdout to be a TTY.
+ */
+export function supportsAnsi(
+  io: CliIo,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (!stdoutIsTTY(io)) return false;
+  if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") return false;
+  if (env.TERM === "dumb") return false;
+  return true;
+}
+
 /** Read all of stdin as text (injected `stdinText` wins, for tests). */
 export async function readStdinText(io: CliIo): Promise<string> {
   if (io.stdinText !== undefined) return io.stdinText;

@@ -44,13 +44,14 @@ import {
   storedStatus,
 } from "../auth/oauth.js";
 import type { StoredLoginStatus } from "../auth/oauth.js";
-import { CliError, err, out, stdoutIsTTY } from "./io.js";
+import { CliError, err, out, supportsAnsi } from "./io.js";
 import type { CliIo } from "./io.js";
 import { createPrompt, isInteractive } from "./prompt.js";
 import type { PickCandidate, PickGroup } from "./prompt.js";
 import { removeSkillFiles, writeSkillFiles, type WrittenSkill } from "./skillwrite.js";
 import { skillInstallName, skillLinkStatus } from "../skills/install.js";
 import { loadManifest, runMute, runSlash, runUnmute } from "./mute.js";
+import { fuzzySuggestions } from "./toolargs.js";
 
 /**
  * Static top-level commands: scan / init / list / doctor / stats /
@@ -79,6 +80,7 @@ export const TOP_COMMANDS = [
   "unmute",
   "muted",
   "slash",
+  "completion",
 ] as const;
 
 /** Warn when a registry id collides with a built-in command name. */
@@ -1332,17 +1334,25 @@ export async function runStats(
 ): Promise<number> {
   const file = statsPath(ctx);
   if (opts.reset) {
-    if (!opts.yes && isInteractive(io, ctx)) {
+    if (!opts.yes && isInteractive(io, ctx, { json: opts.json })) {
       const confirmed = await createPrompt(io).askYesNo(
         "Delete all usage stats? This cannot be undone.",
       );
       if (!confirmed) {
-        out(io, "Cancelled — usage stats kept.");
+        if (opts.json) {
+          io.stdout(`${JSON.stringify({ reset: false, cancelled: true }, null, 2)}\n`);
+        } else {
+          out(io, "Cancelled — usage stats kept.");
+        }
         return 0;
       }
     }
     await resetStats(file);
-    out(io, "Stats cleared.");
+    if (opts.json) {
+      io.stdout(`${JSON.stringify({ reset: true }, null, 2)}\n`);
+    } else {
+      out(io, "Stats cleared.");
+    }
     return 0;
   }
   const events = (await readEvents(file)).filter(
@@ -1783,11 +1793,23 @@ export async function runDaemon(
   if (action === "stop") {
     const status = await daemonPing(ctx);
     if (!status.running) {
-      out(io, "daemon: not running");
+      if (opts.json) {
+        io.stdout(
+          `${JSON.stringify({ action: "stop", running: false, changed: false }, null, 2)}\n`,
+        );
+      } else {
+        out(io, "daemon: not running");
+      }
       return 0;
     }
     await new DaemonBackend({ ctx }).closeDaemon();
-    out(io, "daemon: stopped");
+    if (opts.json) {
+      io.stdout(
+        `${JSON.stringify({ action: "stop", running: false, changed: true }, null, 2)}\n`,
+      );
+    } else {
+      out(io, "daemon: stopped");
+    }
     return 0;
   }
   if (action === "restart") {
@@ -1806,16 +1828,33 @@ export async function runDaemon(
     const backend = new DaemonBackend({ ctx, fallbackToDirectSpawn: false });
     await backend.start();
     const after = await daemonPing(ctx);
-    out(
-      io,
-      after.running
-        ? `daemon: restarted (pid ${after.pid})`
-        : "daemon: start requested but not answering yet",
-    );
+    if (opts.json) {
+      io.stdout(
+        `${JSON.stringify(
+          {
+            action: "restart",
+            running: after.running,
+            pid: after.pid,
+            socketPath: after.socketPath,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      out(
+        io,
+        after.running
+          ? `daemon: restarted (pid ${after.pid})`
+          : "daemon: start requested but not answering yet",
+      );
+    }
     return after.running ? 0 : 1;
   }
+  const suggestions = fuzzySuggestions(action, ["status", "stop", "restart"]);
+  const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
   throw new CliError(
-    `unknown daemon action ${JSON.stringify(action)}: expected status|stop|restart`,
+    `unknown daemon action ${JSON.stringify(action)}: expected status|stop|restart.${hint}`,
     2,
   );
 }
@@ -1841,15 +1880,23 @@ export async function runDefaults(
       1,
     );
   }
+  const hasUnset = opts.unset !== undefined && opts.unset !== "";
+  if (opts.clear && (hasUnset || pairs.length > 0)) {
+    throw new CliError("--clear cannot be combined with --unset or key=value pairs", 2);
+  }
+  if (hasUnset && pairs.length > 0) {
+    throw new CliError("--unset cannot be combined with key=value pairs", 2);
+  }
   if (opts.clear) {
     server.defaults = undefined;
     saveRegistry(ctx, registry);
     out(io, `Cleared defaults for "${serverId}".`);
     return 0;
   }
-  if (opts.unset !== undefined && opts.unset !== "") {
-    const had = server.defaults?.[opts.unset] !== undefined;
-    if (server.defaults) delete server.defaults[opts.unset];
+  if (hasUnset) {
+    const unsetKey = opts.unset!;
+    const had = server.defaults?.[unsetKey] !== undefined;
+    if (server.defaults) delete server.defaults[unsetKey];
     if (server.defaults && Object.keys(server.defaults).length === 0) {
       server.defaults = undefined;
     }
@@ -1857,8 +1904,8 @@ export async function runDefaults(
     out(
       io,
       had
-        ? `Removed default "${opts.unset}" for "${serverId}".`
-        : `No default "${opts.unset}" set for "${serverId}".`,
+        ? `Removed default "${unsetKey}" for "${serverId}".`
+        : `No default "${unsetKey}" set for "${serverId}".`,
     );
     return 0;
   }
@@ -2116,12 +2163,15 @@ function normalizePastedRedirect(raw: string): string {
  * pastes back (via `io.readLine`, else the first non-empty `io.stdinText`
  * line for tests), normalized by {@link normalizePastedRedirect}.
  */
-function defaultManualCallback(io: CliIo): (authorizeUrl: string) => Promise<string> {
+function defaultManualCallback(
+  io: CliIo,
+  ctx?: FsContext,
+): (authorizeUrl: string) => Promise<string> {
   return async (authorizeUrl: string) => {
     out(io, "Open this URL in your browser:");
     out(
       io,
-      stdoutIsTTY(io)
+      supportsAnsi(io, ctx?.env)
         ? `\x1b]8;;${authorizeUrl}\x07${authorizeUrl}\x1b]8;;\x07`
         : authorizeUrl,
     );
@@ -2206,7 +2256,7 @@ export async function runLogin(
     !opts.manual && !opts.manualCallback && !opts.opener && isHeadlessEnv(ctx, io);
   const manualCallback =
     opts.manual || headless
-      ? (opts.manualCallback ?? defaultManualCallback(io))
+      ? (opts.manualCallback ?? defaultManualCallback(io, ctx))
       : opts.manualCallback;
   // Loopback logins print the authorize URL (plus an ssh -L hint when the
   // redirect URI carries an explicit port) before the opener runs.
@@ -2334,7 +2384,11 @@ async function credentialHint(ctx: FsContext, server: ServerDef): Promise<string
 }
 
 /** `mcp2cli login` with no server on a TTY: pick remote (HTTP) servers, then log in to each. */
-export async function runLoginInteractive(ctx: FsContext, io: CliIo): Promise<number> {
+export async function runLoginInteractive(
+  ctx: FsContext,
+  io: CliIo,
+  opts: { manual?: boolean } = {},
+): Promise<number> {
   const servers = listServers(loadRegistry(ctx)).filter(
     (server) => server.transport.kind === "http",
   );
@@ -2365,7 +2419,12 @@ export async function runLoginInteractive(ctx: FsContext, io: CliIo): Promise<nu
   let failed = false;
   for (const id of picked) {
     try {
-      const code = await runLogin(ctx, io, id);
+      const code = await runLogin(
+        ctx,
+        io,
+        id,
+        opts.manual !== undefined ? { manual: opts.manual } : {},
+      );
       if (code !== 0) failed = true;
     } catch (error) {
       failed = true;

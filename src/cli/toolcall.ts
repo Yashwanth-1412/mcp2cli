@@ -21,12 +21,16 @@ import { expandStringMap, lookupFromRecord } from "./envexpand.js";
 import { CliError, err, out, readStdinText, stdoutIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import {
+  fuzzySuggestions,
+  levenshteinDistance,
   parseToolArgs,
   serverHelpText,
   shouldDeferSelected,
   toolHelpText,
   type ToolOutputOptions,
 } from "./toolargs.js";
+
+export { fuzzySuggestions, levenshteinDistance };
 
 /**
  * Dynamic `<server> <tool>` execution: cache lookup (probe when missing),
@@ -35,61 +39,6 @@ import {
  */
 
 const RETRY_PATTERN = /-32602|not found|unknown tool/i;
-
-/**
- * Levenshtein edit distance (case-insensitive). Small two-row DP, no
- * dependency — used only for "did you mean" suggestions on unknown
- * server/tool names.
- */
-export function levenshteinDistance(a: string, b: string): number {
-  const left = a.toLowerCase();
-  const right = b.toLowerCase();
-  if (left === right) return 0;
-  if (left.length === 0) return right.length;
-  if (right.length === 0) return left.length;
-  let previous = Array.from({ length: right.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= left.length; i++) {
-    const current = [i];
-    for (let j = 1; j <= right.length; j++) {
-      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
-      current.push(
-        Math.min(
-          current[j - 1]! + 1, // insertion
-          previous[j]! + 1, // deletion
-          previous[j - 1]! + cost, // substitution / match
-        ),
-      );
-    }
-    previous = current;
-  }
-  return previous[right.length]!;
-}
-
-/**
- * Closest-name suggestions for `input`: candidates within edit distance 2
- * (candidate length <= 6) or 3 (longer candidates), at most 3 results,
- * sorted by distance then alphabetically. Duplicates are ignored.
- */
-export function fuzzySuggestions(
-  input: string,
-  candidates: readonly string[],
-  maxSuggestions = 3,
-): string[] {
-  const seen = new Set<string>();
-  const scored: { name: string; distance: number }[] = [];
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    const distance = levenshteinDistance(input, candidate);
-    const threshold = candidate.length <= 6 ? 2 : 3;
-    if (distance <= threshold) scored.push({ name: candidate, distance });
-  }
-  scored.sort(
-    (x, y) =>
-      x.distance - y.distance || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0),
-  );
-  return scored.slice(0, Math.max(0, maxSuggestions)).map((entry) => entry.name);
-}
 
 /** Copy of `server` with `${VAR}` / `${VAR:-default}` refs expanded. */
 export function serverWithExpandedEnv(server: ServerDef, ctx: FsContext): ServerDef {
@@ -155,17 +104,26 @@ export async function runServerLevel(
     return runPrompts(ctx, io, server, second, rest);
   }
   if (first === undefined || first === "--list") {
-    const rest = first === "--list" ? args.slice(1) : [];
+    const listArgs = first === "--list" ? args.slice(1) : [];
     let verbose = false;
+    let json = false;
     let limit: number | undefined;
-    for (let i = 0; i < rest.length; i++) {
-      const token = rest[i]!;
+    for (let i = 0; i < listArgs.length; i++) {
+      const token = listArgs[i]!;
+      if (token === "--help" || token === "-h") {
+        io.stdout(serverHelpText(server.id, cache.tools));
+        return 0;
+      }
       if (token === "--verbose" || token === "-v") {
         verbose = true;
         continue;
       }
+      if (token === "--json") {
+        json = true;
+        continue;
+      }
       if (token === "--limit" || token.startsWith("--limit=")) {
-        const raw = token === "--limit" ? rest[++i] : token.slice("--limit=".length);
+        const raw = token === "--limit" ? listArgs[++i] : token.slice("--limit=".length);
         const parsed = raw === undefined ? NaN : Number(raw);
         if (!Number.isInteger(parsed) || parsed < 0) {
           throw new CliError(`flag --limit: expected a non-negative integer`);
@@ -173,13 +131,26 @@ export async function runServerLevel(
         limit = parsed;
         continue;
       }
+      const suggestions = fuzzySuggestions(token, ["--verbose", "--limit", "--json", "--help"]);
+      const hint = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
       throw new CliError(
-        `unknown flag ${JSON.stringify(token)} for --list (try --verbose or --limit <n>)`,
+        `unknown flag ${JSON.stringify(token)} for --list (try --verbose, --limit <n>, or --json).${hint}`,
       );
     }
     const sorted = [...cache.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    const cap = limit ?? (verbose ? sorted.length : 50);
+    const cap = limit ?? (verbose || json ? sorted.length : 50);
     const shownTools = sorted.slice(0, cap);
+    if (json) {
+      emitJson(
+        io,
+        shownTools.map((tool) => ({
+          server: server.id,
+          name: tool.name,
+          description: tool.description ?? "",
+        })),
+      );
+      return 0;
+    }
     for (const tool of shownTools) {
       if (!tool.description) {
         out(io, tool.name);
@@ -205,13 +176,43 @@ export async function runServerLevel(
     return 0;
   }
   if (first === "--search") {
-    if (!second) throw new CliError(`usage: mcp2cli ${server.id} --search <query>`);
-    const query = second.toLowerCase();
+    const searchArgs = args.slice(1);
+    if (searchArgs.includes("--help") || searchArgs.includes("-h")) {
+      io.stdout(serverHelpText(server.id, cache.tools));
+      return 0;
+    }
+    let json = false;
+    const positional: string[] = [];
+    for (const token of searchArgs) {
+      if (token === "--json") {
+        json = true;
+      } else if (token.startsWith("-")) {
+        throw new CliError(
+          `unknown flag ${JSON.stringify(token)} for --search (try --json or --help)`,
+        );
+      } else {
+        positional.push(token);
+      }
+    }
+    const rawQuery = positional[0];
+    if (!rawQuery) throw new CliError(`usage: mcp2cli ${server.id} --search <query> [--json]`);
+    const query = rawQuery.toLowerCase();
     const hits = cache.tools.filter(
       (tool) =>
         tool.name.toLowerCase().includes(query) ||
         (tool.description ?? "").toLowerCase().includes(query),
     );
+    if (json) {
+      emitJson(
+        io,
+        hits.map((tool) => ({
+          server: server.id,
+          name: tool.name,
+          description: tool.description ?? "",
+        })),
+      );
+      return 0;
+    }
     for (const tool of hits) {
       out(io, tool.description ? `${tool.name} — ${tool.description}` : tool.name);
     }
@@ -276,6 +277,11 @@ function resourcesHelpText(serverId: string): string {
     "or read one resource by URI.",
     "Output is JSON (pretty-printed when stdout is a TTY).",
     "",
+    "Examples:",
+    `  mcp2cli ${serverId} resources`,
+    `  mcp2cli ${serverId} resources templates`,
+    `  mcp2cli ${serverId} resources file:///README.md`,
+    "",
   ].join("\n");
 }
 
@@ -286,6 +292,10 @@ function promptsHelpText(serverId: string): string {
     "",
     "List all prompts, or get one prompt by name with --arg k=v arguments.",
     "Output is JSON (pretty-printed when stdout is a TTY).",
+    "",
+    "Examples:",
+    `  mcp2cli ${serverId} prompts`,
+    `  mcp2cli ${serverId} prompts summarize --arg length=short`,
     "",
   ].join("\n");
 }
@@ -555,11 +565,15 @@ export async function runToolCall(
       tool = cache.tools.find((entry) => entry.name === toolName);
     }
     if (!tool) {
-      const names = cache.tools.map((entry) => entry.name).join(", ") || "(no tools cached)";
-      const suggestions = fuzzySuggestions(
-        toolName,
-        cache.tools.map((entry) => entry.name),
-      );
+      const allNames = cache.tools.map((entry) => entry.name);
+      const maxInline = 12;
+      const names =
+        allNames.length === 0
+          ? "(no tools cached)"
+          : allNames.length <= maxInline
+            ? allNames.join(", ")
+            : `${allNames.slice(0, maxInline).join(", ")} … (+${allNames.length - maxInline} more; run \`mcp2cli ${server.id} --list\`)`;
+      const suggestions = fuzzySuggestions(toolName, allNames);
       const suggestionText =
         suggestions.length > 0
           ? ` Did you mean: ${suggestions.join(", ")}? For exact tool names, run \`mcp2cli search ${toolName}\` or \`mcp2cli ${server.id} --list\`.`
