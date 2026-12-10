@@ -277,7 +277,7 @@ pickers; in scripts pass the server id explicitly
       collect,
       [] as string[],
     )
-    .option("--oauth", "Opt this server into OAuth Bearer auth (only with --url)")
+    .option("--oauth", "Opt this server into OAuth Bearer auth (only with --url); with no stored login, add saves first, then on a TTY logs in and re-probes in one shot (off-TTY it saves without probing and prints the login + update follow-ups)")
     .option("--command <exe>", "Local executable to spawn")
     .option("--arg <value>", "Argument for --command (repeatable)", collect, [] as string[])
     .option("--env <kv>", "Environment variable as K=V (repeatable)", collect, [] as string[])

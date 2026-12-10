@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { spawn } from "cross-spawn";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SERVER_NAME, SERVER_VERSION } from "./fixtures/server.js";
 

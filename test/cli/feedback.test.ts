@@ -227,7 +227,12 @@ describe("init installs the mcp2cli shim", () => {
     );
     const io = memIo();
     expect(await main(["node", "mcp2cli", "init"], ctx, io)).toBe(0);
-    const shim = join(ctx.home, ".local", "bin", "mcp2cli");
+    const shim = join(
+      ctx.home,
+      ".local",
+      "bin",
+      process.platform === "win32" ? "mcp2cli.cmd" : "mcp2cli",
+    );
     expect(existsSync(shim)).toBe(true);
     expect(readFileSync(shim, "utf8")).toContain("# mcp2cli managed shim");
     expect(io.outText()).toContain("Installed mcp2cli shim");
