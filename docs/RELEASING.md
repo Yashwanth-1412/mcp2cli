@@ -1,6 +1,8 @@
 # Releasing
 
-mcp2cli publishes to npm as `mcp2cli`. Releases are driven by git tags and the
+mcp2cli publishes to npm as `@yashwanth-1412/mcp2cli` (the unscoped name
+was rejected by npm as too similar to the existing `cp-cli` package).
+Releases are driven by git tags and the
 [`publish` workflow](../.github/workflows/publish.yml). Nothing is published
 from a developer machine.
 
@@ -10,11 +12,13 @@ Run through this before tagging a release.
 
 - [ ] **CI is green** on all operating systems and Node versions in the matrix
       (Linux/macOS/Windows × Node 20/22).
-- [ ] **npm name is still available.** Re-check `mcp2cli` on the npm registry;
-      it was free at research time but that can change. If the name is taken,
-      stop and revisit the package name before tagging.
+- [ ] **npm name is still available.** Re-check `@yashwanth-1412/mcp2cli` on
+      the npm registry before tagging. If the name is taken, stop and revisit
+      the package name.
 - [ ] **You are logged in / authorized.** Locally confirm `npm whoami` works.
-      In CI, the repository has a valid `NPM_TOKEN` secret with publish rights.
+      In CI, the repository has a valid `NPM_TOKEN` secret: a granular token
+      with publish rights for this package **and bypass-2FA enabled**
+      (npm rejects publishes without it: E403).
 - [ ] **Version bumped in `package.json` only.** The version lives in one place;
       do not hand-edit generated files.
 - [ ] **CHANGELOG updated.** Move entries from `[Unreleased]` into a new version
@@ -23,7 +27,7 @@ Run through this before tagging a release.
       without the leading `v`; the workflow fails otherwise) and push it. The
       tag push triggers the publish workflow.
 - [ ] **Verify the result.** Confirm the npm page shows the new version and
-      provenance, and run `npx mcp2cli@X.Y.Z --version` from a clean
+      provenance, and run `npx @yashwanth-1412/mcp2cli@X.Y.Z --version` from a clean
       environment (fresh shell, no local install).
 
 ## Versioning policy
@@ -81,7 +85,7 @@ the SHA-256 checksum against `checksums.txt` when available, and installs
 `mcp2cli` into `~/.local/bin` (override with `--install-dir` /
 `MCP2CLI_INSTALL_DIR`) without sudo. It prints a PATH hint instead of
 editing rc files. On Windows `install.sh` refuses to run: use
-`npm install -g mcp2cli` or download `mcp2cli-windows-x64.exe` from the
+`npm install -g @yashwanth-1412/mcp2cli` or download `mcp2cli-windows-x64.exe` from the
 releases page manually.
 
 Verify a downloaded binary against `checksums.txt` before running it:
@@ -108,7 +112,7 @@ Smoke-test checklist for a binary release:
   version with a message pointing at the fixed version:
 
   ```sh
-  npm deprecate mcp2cli@X.Y.Z "Deprecated: upgrade to X.Y.(Z+1) — see <issue>"
+  npm deprecate @yashwanth-1412/mcp2cli@X.Y.Z "Deprecated: upgrade to X.Y.(Z+1) — see <issue>"
   ```
 
   Then publish a fixed patch release.

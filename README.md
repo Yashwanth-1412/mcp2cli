@@ -36,13 +36,13 @@ from the release page, or use the npm path below.
 **Via npm (needs Node.js ≥ 20):**
 
 ```bash
-npm install -g mcp2cli
+npm install -g @yashwanth-1412/mcp2cli
 ```
 
 **No install (one-off):**
 
 ```bash
-npx mcp2cli init
+npx @yashwanth-1412/mcp2cli init
 ```
 
 ## Quickstart

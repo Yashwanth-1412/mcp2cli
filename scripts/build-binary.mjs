@@ -112,7 +112,7 @@ const result = spawnSync(
 if (result.error) {
   if (result.error.code === "ENOENT") {
     console.error(
-      "error: bun not found on PATH. Install Bun (https://bun.sh) or use npm (`npm install -g mcp2cli`) instead.",
+      "error: bun not found on PATH. Install Bun (https://bun.sh) or use npm (`npm install -g @yashwanth-1412/mcp2cli`) instead.",
     );
   } else {
     console.error(`error: failed to run bun: ${result.error.message}`);

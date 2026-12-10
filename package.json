@@ -1,6 +1,6 @@
 {
-  "name": "mcp2cli",
-  "version": "0.2.0",
+  "name": "@yashwanth-1412/mcp2cli",
+  "version": "0.2.1",
   "description": "Convert MCP servers you already have configured into pipe-friendly CLIs and agent skills — zero context tax, zero config rewrites.",
   "type": "module",
   "bin": {

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+### Changed
+
+- npm package renamed to `@yashwanth-1412/mcp2cli` (npm rejected the
+  unscoped name as too similar to the existing `cp-cli` package). Binary
+  name (`mcp2cli`) and GitHub Releases are unchanged.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
@@ -108,6 +116,7 @@ Initial release.
 - Deterministic stdio and HTTP fixture servers with test suites, and CI across
   three operating systems and Node 20/22.
 
-[Unreleased]: https://github.com/Yashwanth-1412/mcp2cli/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Yashwanth-1412/mcp2cli/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Yashwanth-1412/mcp2cli/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Yashwanth-1412/mcp2cli/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Yashwanth-1412/mcp2cli/releases/tag/v0.1.0

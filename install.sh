@@ -149,7 +149,7 @@ case "$OS_RAW" in
     cat >&2 <<EOF
 mcp2cli: install.sh does not run on Windows ($OS_RAW).
 Install instead with npm:
-  npm install -g mcp2cli
+  npm install -g @yashwanth-1412/mcp2cli
 or download mcp2cli-windows-x64.exe from the releases page with PowerShell
 and verify it against checksums.txt:
   \$exe = "$BASE_URL/latest/download/mcp2cli-windows-x64.exe"
@@ -159,7 +159,7 @@ EOF
     ;;
   *)
     echo "mcp2cli: unsupported operating system: $OS_RAW" >&2
-    echo "mcp2cli: supported platforms are macOS (Darwin) and Linux; on Windows use npm (npm install -g mcp2cli)." >&2
+    echo "mcp2cli: supported platforms are macOS (Darwin) and Linux; on Windows use npm (npm install -g @yashwanth-1412/mcp2cli)." >&2
     exit 1
     ;;
 esac
