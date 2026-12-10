@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OAuth login is headless/SSH-friendly: print-and-paste completes from
+  any device (auto-detected, OSC8-clickable URL, bare `code=…&state=…`
+  pastes accepted), and loopback mode prints the authorize URL with an
+  `ssh -L` tunnel hint instead of silently depending on a local browser.
 - Generated skills now pinpoint exact flags so agents stop exploring via
   `--help`: parameter tables carry the kebab Flag column (required-first
   ordering), examples include all required params with runnable dummies,

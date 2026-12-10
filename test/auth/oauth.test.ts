@@ -366,6 +366,41 @@ describe("login + persistence", () => {
     await expect(fetch(`${redirectUri}?code=x&state=${st}`)).rejects.toThrow();
   });
 
+  it("loopback login invokes onAuthorizeUrl before the opener and ignores printer errors", async () => {
+    const { ctx } = await freshCtx();
+    const order: string[] = [];
+    const seen: { authorizeUrl: string; redirectUri: string }[] = [];
+    let release!: (url: string) => void;
+    const saw = new Promise<string>((r) => {
+      release = r;
+    });
+    const provider = new McpOAuthProvider({
+      ctx,
+      serverUrl: mcpUrl(),
+      onAuthorizeUrl: (authorizeUrl: string, redirectUri: string) => {
+        order.push("onAuthorizeUrl");
+        seen.push({ authorizeUrl, redirectUri });
+        throw new Error("printer must not break login");
+      },
+      opener: (url: string) => {
+        order.push("opener");
+        release(url);
+      },
+    });
+    const loginP = provider.login();
+    const authorizeUrl = new URL(await saw);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.authorizeUrl).toBe(authorizeUrl.toString());
+    expect(seen[0]!.redirectUri).toBe(authorizeUrl.searchParams.get("redirect_uri"));
+    expect(seen[0]!.redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    expect(order).toEqual(["onAuthorizeUrl", "opener"]);
+    const st = authorizeUrl.searchParams.get("state")!;
+    const cb = await fetch(`${seen[0]!.redirectUri}?code=authcode123&state=${st}`);
+    expect(cb.status).toBe(200);
+    const tokens = await loginP;
+    expect(tokens.access_token).toBe("access-1");
+  });
+
   it("login rejects a callback with the wrong state", async () => {
     const { ctx } = await freshCtx();
     const provider = quietProvider(ctx, {

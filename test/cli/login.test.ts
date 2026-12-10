@@ -18,10 +18,11 @@ import { mkdtempSync, existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../../src/cli/main.js";
-import { runLogin, runLogout } from "../../src/cli/commands.js";
+import { isHeadlessEnv, runLogin, runLogout } from "../../src/cli/commands.js";
 import { CliError } from "../../src/cli/io.js";
 import type { CliIo } from "../../src/cli/io.js";
 import { oauthDirFor } from "../../src/auth/oauth.js";
+import type { McpOAuthProvider } from "../../src/auth/oauth.js";
 import type { FsContext, ServerDef } from "../../src/core/types.js";
 import { fingerprint, saveRegistry } from "../../src/registry/registry.js";
 
@@ -180,6 +181,40 @@ function memIo(opts: { stdinText?: string; readLine?: () => Promise<string> } = 
   if (opts.stdinText !== undefined) io.stdinText = opts.stdinText;
   if (opts.readLine !== undefined) io.readLine = opts.readLine;
   return io;
+}
+
+/**
+ * Deterministic ctx for headless-detection tests: scrub the host runner's
+ * CI/SSH/TERM/DISPLAY signals (makeCtx spreads process.env), then apply the
+ * caller's overrides on a chosen platform.
+ */
+function cleanCtx(
+  envOverrides: Record<string, string | undefined> = {},
+  platform: FsContext["platform"] = "darwin",
+): FsContext {
+  const ctx = makeCtx();
+  return {
+    ...ctx,
+    platform,
+    env: {
+      ...ctx.env,
+      SSH_CONNECTION: undefined,
+      SSH_TTY: undefined,
+      CI: undefined,
+      TERM: "xterm-256color",
+      DISPLAY: undefined,
+      WAYLAND_DISPLAY: undefined,
+      ...envOverrides,
+    },
+  };
+}
+
+/** Minimal fake provider for runLogin factory tests (login/status only). */
+function fakeProvider(loginImpl: () => Promise<unknown>): McpOAuthProvider {
+  return {
+    login: loginImpl,
+    status: async () => ({ loggedIn: true, scopes: ["read", "write"] }),
+  } as unknown as McpOAuthProvider;
 }
 
 /** Callback URL synthesizer for the injected-manualCallback test. */
@@ -348,5 +383,194 @@ describe("mcp2cli login/logout", () => {
       },
     });
     expect(code).toBe(0);
+  });
+
+  it("isHeadlessEnv matrix: SSH / CI / TERM=dumb / linux-display signals", () => {
+    const io = memIo();
+    // SSH wins even with a display present (any platform).
+    expect(
+      isHeadlessEnv(cleanCtx({ SSH_CONNECTION: "a 1 b 22", DISPLAY: ":0" }, "linux"), io),
+    ).toBe(true);
+    expect(isHeadlessEnv(cleanCtx({ SSH_TTY: "/dev/pts/0" }, "darwin"), io)).toBe(true);
+    // Linux with neither DISPLAY nor WAYLAND_DISPLAY.
+    expect(isHeadlessEnv(cleanCtx({}, "linux"), io)).toBe(true);
+    // Linux with a display surface.
+    expect(isHeadlessEnv(cleanCtx({ DISPLAY: ":0" }, "linux"), io)).toBe(false);
+    expect(isHeadlessEnv(cleanCtx({ WAYLAND_DISPLAY: "wayland-1" }, "linux"), io)).toBe(false);
+    // TERM=dumb and CI truthy.
+    expect(isHeadlessEnv(cleanCtx({ TERM: "dumb" }, "darwin"), io)).toBe(true);
+    expect(isHeadlessEnv(cleanCtx({ CI: "1" }, "darwin"), io)).toBe(true);
+    // Plain env, CI=false, and empty SSH_CONNECTION are not headless.
+    expect(isHeadlessEnv(cleanCtx({}, "darwin"), io)).toBe(false);
+    expect(isHeadlessEnv(cleanCtx({ CI: "false" }, "darwin"), io)).toBe(false);
+    expect(isHeadlessEnv(cleanCtx({ SSH_CONNECTION: "" }, "darwin"), io)).toBe(false);
+  });
+
+  it("headless SSH env auto-uses the manual paste flow and never opens a browser", async () => {
+    const ctx = cleanCtx({ SSH_CONNECTION: "192.0.2.1 51000 192.0.2.2 22" });
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    io.readLine = async () => "http://127.0.0.1/callback?code=readline-code&state=xyz";
+    let factoryCallback: ((authorizeUrl: string) => Promise<string>) | undefined;
+    let receivedByProvider = "";
+    const openerCalls: string[] = [];
+    const code = await runLogin(ctx, io, "remote", {
+      providerFactory: (_serverUrl, manualCallback) => {
+        factoryCallback = manualCallback;
+        return fakeProvider(async () => {
+          if (manualCallback) {
+            // Real provider manual path: resolve via the callback, never the opener.
+            receivedByProvider = await manualCallback(
+              "https://as.example/authorize?state=xyz",
+            );
+            return { access_token: "access-x" };
+          }
+          openerCalls.push("https://as.example/authorize?state=xyz");
+          return { access_token: "access-x" };
+        });
+      },
+    });
+    expect(code).toBe(0);
+    expect(factoryCallback).toBeDefined();
+    expect(receivedByProvider).toBe(
+      "http://127.0.0.1/callback?code=readline-code&state=xyz",
+    );
+    expect(io.outText()).toContain("https://as.example/authorize?state=xyz");
+    expect(io.errText()).toContain(
+      "Headless/SSH environment detected — no browser will be opened here.",
+    );
+    expect(io.errText()).toContain(
+      "Open the URL printed next on any device, then paste the redirect URL back here.",
+    );
+    expect(io.errText()).toContain(
+      "Open the URL above in a browser on any device and approve access.",
+    );
+    expect(io.errText()).toContain(
+      "Your browser will land on a http://127.0.0.1/callback... address that fails to load — that is expected. Copy the FULL address-bar URL and paste it here:",
+    );
+    expect(io.outText()).not.toContain("\x1b]8;;");
+    expect(openerCalls).toEqual([]);
+    expect(io.errText()).not.toContain("Opening browser");
+  });
+
+  it("non-headless login passes an onAuthorizeUrl printer with an ssh -L hint", async () => {
+    const ctx = cleanCtx({}, "darwin");
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    let factoryCallback: unknown = "unset";
+    let capturedPrinter: ((authorizeUrl: string, redirectUri: string) => void) | undefined;
+    const code = await runLogin(ctx, io, "remote", {
+      providerFactory: (_serverUrl, manualCallback, onAuthorizeUrl) => {
+        factoryCallback = manualCallback;
+        capturedPrinter = onAuthorizeUrl;
+        return fakeProvider(async () => {
+          onAuthorizeUrl?.(
+            "https://as.example/authorize?state=xyz",
+            "http://127.0.0.1:54321/callback",
+          );
+          return { access_token: "access-x" };
+        });
+      },
+    });
+    expect(code).toBe(0);
+    expect(factoryCallback).toBeUndefined();
+    expect(capturedPrinter).toBeDefined();
+    expect(io.errText()).toContain("Opening browser");
+    expect(io.errText()).toContain("Authorize URL: https://as.example/authorize?state=xyz");
+    expect(io.errText()).toContain(
+      "If this browser is on another machine, forward the loopback port first: ssh -L 54321:127.0.0.1:54321 <this-host>",
+    );
+  });
+
+  it("onAuthorizeUrl printer omits the ssh -L hint without an explicit port", async () => {
+    const ctx = cleanCtx({}, "darwin");
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    const code = await runLogin(ctx, io, "remote", {
+      providerFactory: (_serverUrl, _manualCallback, onAuthorizeUrl) =>
+        fakeProvider(async () => {
+          onAuthorizeUrl?.(
+            "https://as.example/authorize?state=xyz",
+            "http://127.0.0.1/callback",
+          );
+          return { access_token: "access-x" };
+        }),
+    });
+    expect(code).toBe(0);
+    expect(io.errText()).toContain("Authorize URL: https://as.example/authorize?state=xyz");
+    expect(io.errText()).not.toContain("ssh -L");
+  });
+
+  it("manual paste of a bare query wraps onto the loopback callback (readLine)", async () => {
+    const ctx = cleanCtx();
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    io.readLine = async () => "code=abc&state=xyz";
+    let received = "";
+    const code = await runLogin(ctx, io, "remote", {
+      manual: true,
+      providerFactory: (_serverUrl, manualCallback) =>
+        fakeProvider(async () => {
+          received = await manualCallback!("https://as.example/authorize?state=xyz");
+          return { access_token: "access-x" };
+        }),
+    });
+    expect(code).toBe(0);
+    expect(received).toBe("http://127.0.0.1/callback?code=abc&state=xyz");
+  });
+
+  it("manual paste of a bare query wraps onto the loopback callback (stdinText)", async () => {
+    const ctx = cleanCtx();
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo({ stdinText: "code=abc&state=xyz\n" });
+    let received = "";
+    const code = await runLogin(ctx, io, "remote", {
+      manual: true,
+      providerFactory: (_serverUrl, manualCallback) =>
+        fakeProvider(async () => {
+          received = await manualCallback!("https://as.example/authorize?state=xyz");
+          return { access_token: "access-x" };
+        }),
+    });
+    expect(code).toBe(0);
+    expect(received).toBe("http://127.0.0.1/callback?code=abc&state=xyz");
+  });
+
+  it("manual paste of a bare code without code= fails login", async () => {
+    const ctx = cleanCtx();
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    io.readLine = async () => "abc123";
+    const code = await runLogin(ctx, io, "remote", {
+      manual: true,
+      providerFactory: (_serverUrl, manualCallback) =>
+        fakeProvider(async () => {
+          await manualCallback!("https://as.example/authorize?state=xyz");
+          return { access_token: "access-x" };
+        }),
+    });
+    expect(code).toBe(1);
+    expect(io.errText()).toContain("no redirect URL pasted");
+  });
+
+  it("manual authorize URL is an OSC8 hyperlink when stdout is a TTY", async () => {
+    const ctx = cleanCtx();
+    seed(ctx, [httpServer(mcpUrl())]);
+    const io = memIo();
+    io.isTTY = true;
+    io.readLine = async () => "http://127.0.0.1/callback?code=readline-code&state=xyz";
+    const code = await runLogin(ctx, io, "remote", {
+      manual: true,
+      providerFactory: (_serverUrl, manualCallback) =>
+        fakeProvider(async () => {
+          await manualCallback!("https://as.example/authorize?state=xyz");
+          return { access_token: "access-x" };
+        }),
+    });
+    expect(code).toBe(0);
+    expect(io.outText()).toContain(
+      "\x1b]8;;https://as.example/authorize?state=xyz\x07" +
+        "https://as.example/authorize?state=xyz\x1b]8;;\x07",
+    );
   });
 });

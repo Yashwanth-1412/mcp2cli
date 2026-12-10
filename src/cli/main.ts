@@ -227,7 +227,7 @@ pickers; in scripts pass the server id explicitly
         "prints stored status with --status without touching the network)",
     )
     .argument("[server]", "Server id (omit on a TTY for an interactive picker)")
-    .option("--manual", "Headless mode: print the authorize URL and paste back the redirect URL")
+    .option("--manual", "Headless mode: print the authorize URL and paste back the redirect URL (auto-detected on SSH/headless hosts)")
     .option("--status", "Show stored login status only (no network, no login)")
     .action(async (server: string | undefined, options: { manual?: boolean; status?: boolean }) => {
       if (server) {

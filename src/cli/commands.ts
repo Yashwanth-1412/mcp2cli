@@ -44,7 +44,7 @@ import {
   storedStatus,
 } from "../auth/oauth.js";
 import type { StoredLoginStatus } from "../auth/oauth.js";
-import { CliError, err, out } from "./io.js";
+import { CliError, err, out, stdoutIsTTY } from "./io.js";
 import type { CliIo } from "./io.js";
 import { createPrompt, isInteractive } from "./prompt.js";
 import type { PickCandidate, PickGroup } from "./prompt.js";
@@ -1917,6 +1917,56 @@ export async function runAlias(
 
 // --- login / logout ---------------------------------------------------------
 
+/** Env truthiness: defined and trimmed-lowercase not in ['', '0', 'false', 'no'] (same definition as prompt.ts). */
+function envTruthy(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no";
+}
+
+/**
+ * Whether this environment is headless/SSH, where a loopback browser login
+ * can never complete: an SSH session (`SSH_CONNECTION`/`SSH_TTY` non-empty,
+ * any platform), CI truthy, `TERM=dumb`, or Linux with neither `DISPLAY`
+ * nor `WAYLAND_DISPLAY` set. `io` is kept for signature symmetry with the
+ * surrounding CLI helpers (detection is purely env/platform based).
+ */
+export function isHeadlessEnv(ctx: FsContext, io: CliIo): boolean {
+  void io;
+  const env = ctx.env;
+  if ((env.SSH_CONNECTION ?? "").trim() !== "") return true;
+  if ((env.SSH_TTY ?? "").trim() !== "") return true;
+  if (envTruthy(env.CI)) return true;
+  if ((env.TERM ?? "").trim() === "dumb") return true;
+  if (
+    ctx.platform === "linux" &&
+    (env.DISPLAY ?? "").trim() === "" &&
+    (env.WAYLAND_DISPLAY ?? "").trim() === ""
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Extra opts handed to a login `providerFactory` alongside the positional args. */
+export interface LoginProviderFactoryOpts {
+  manualCallback?: (authorizeUrl: string) => Promise<string>;
+  onAuthorizeUrl?: (authorizeUrl: string, redirectUri: string) => void;
+  opener?: (url: string) => void | Promise<void>;
+}
+
+/**
+ * The `onAuthorizeUrl` printer passed to `providerFactory`: callable as
+ * `(authorizeUrl, redirectUri)`, and carrying the factory opts as properties
+ * so factories expecting an opts object in this position can read
+ * `.onAuthorizeUrl` (itself) / `.manualCallback` / `.opener` off it.
+ */
+export type OnAuthorizeUrlPrinter = ((
+  authorizeUrl: string,
+  redirectUri: string,
+) => void) &
+  LoginProviderFactoryOpts;
+
 /** Options for `mcp2cli login <server>` (mirrors the commander flags in main.ts). */
 export interface LoginOptions {
   /** Headless mode: print the authorize URL, paste back the redirect URL. */
@@ -1926,12 +1976,16 @@ export interface LoginOptions {
   /**
    * Test seam: build the OAuth provider for a server URL. Receives the
    * resolved manual callback (undefined for loopback mode) so tests can
-   * compose it with a mock fetch function. Defaults to the real
+   * compose it with a mock fetch function, plus the `onAuthorizeUrl`
+   * printer for loopback mode (undefined when a manual callback is in use)
+   * and a plain opts object carrying both. Defaults to the real
    * `McpOAuthProvider` (plus `opener` when given).
    */
   providerFactory?: (
     serverUrl: string,
     manualCallback: ((authorizeUrl: string) => Promise<string>) | undefined,
+    onAuthorizeUrl?: OnAuthorizeUrlPrinter,
+    factoryOpts?: LoginProviderFactoryOpts,
   ) => McpOAuthProvider;
   /** Browser opener override for loopback mode (tests). */
   opener?: (url: string) => void | Promise<void>;
@@ -1965,17 +2019,50 @@ function printStoredStatus(
 }
 
 /**
- * Default headless callback for `--manual`: prints the authorize URL, then
- * resolves with the redirect URL the user pastes back (via `io.readLine`,
- * else the first non-empty `io.stdinText` line for tests).
+ * Normalize a pasted redirect value: an http(s) URL token is used as-is;
+ * a bare query containing `code=` (the user copied only the query, or it
+ * sits among surrounding words) is wrapped onto the loopback callback URL,
+ * taking the first whitespace-delimited token that carries `code=`.
+ * Anything else (including a bare code without `code=`) yields "" so the
+ * caller throws its existing CliError.
+ */
+function normalizePastedRedirect(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") return "";
+  const tokens = trimmed.split(/\s+/);
+  const first = tokens[0]!;
+  if (first.startsWith("http://") || first.startsWith("https://")) return first;
+  const token = tokens.find((entry) => entry.includes("code="));
+  if (!token) return "";
+  if (token.startsWith("http://") || token.startsWith("https://")) return token;
+  const query = token.startsWith("?") ? token.slice(1) : token;
+  return `http://127.0.0.1/callback?${query}`;
+}
+
+/**
+ * Default headless callback for `--manual` (and auto-detected headless
+ * logins): prints the authorize URL (a terminal-clickable OSC8 hyperlink
+ * when stdout is a TTY), then resolves with the redirect URL the user
+ * pastes back (via `io.readLine`, else the first non-empty `io.stdinText`
+ * line for tests), normalized by {@link normalizePastedRedirect}.
  */
 function defaultManualCallback(io: CliIo): (authorizeUrl: string) => Promise<string> {
   return async (authorizeUrl: string) => {
     out(io, "Open this URL in your browser:");
-    out(io, authorizeUrl);
-    err(io, "Paste the redirect URL you were sent to:");
+    out(
+      io,
+      stdoutIsTTY(io)
+        ? `\x1b]8;;${authorizeUrl}\x07${authorizeUrl}\x1b]8;;\x07`
+        : authorizeUrl,
+    );
+    err(io, "Open the URL above in a browser on any device and approve access.");
+    err(
+      io,
+      "Your browser will land on a http://127.0.0.1/callback... address that fails to load — " +
+        "that is expected. Copy the FULL address-bar URL and paste it here:",
+    );
     if (io.readLine) {
-      const line = (await io.readLine()).trim();
+      const line = normalizePastedRedirect(await io.readLine());
       if (line !== "") return line;
       throw new CliError(
         "mcp2cli: no redirect URL pasted; re-run login and complete the browser step",
@@ -1983,10 +2070,11 @@ function defaultManualCallback(io: CliIo): (authorizeUrl: string) => Promise<str
       );
     }
     if (io.stdinText !== undefined) {
-      const line = io.stdinText
+      const rawLine = io.stdinText
         .split(/\r?\n/)
         .map((entry) => entry.trim())
         .find((entry) => entry.length > 0);
+      const line = rawLine ? normalizePastedRedirect(rawLine) : "";
       if (line) return line;
       throw new CliError(
         "mcp2cli: no redirect URL on stdin; paste the URL you were sent to",
@@ -2041,20 +2129,66 @@ export async function runLogin(
     );
   }
   const url = server.transport.url;
-  const manualCallback = opts.manual
-    ? (opts.manualCallback ?? defaultManualCallback(io))
-    : opts.manualCallback;
+  // On headless/SSH hosts a loopback browser login can never arrive, so
+  // fall back to the manual paste flow automatically (unless the caller
+  // already picked a mode: --manual, an injected callback, or an opener).
+  const headless =
+    !opts.manual && !opts.manualCallback && !opts.opener && isHeadlessEnv(ctx, io);
+  const manualCallback =
+    opts.manual || headless
+      ? (opts.manualCallback ?? defaultManualCallback(io))
+      : opts.manualCallback;
+  // Loopback logins print the authorize URL (plus an ssh -L hint when the
+  // redirect URI carries an explicit port) before the opener runs.
+  let onAuthorizeUrl: OnAuthorizeUrlPrinter | undefined;
+  if (!manualCallback) {
+    const printer = ((authorizeUrl: string, redirectUri: string) => {
+      err(io, `Authorize URL: ${authorizeUrl}`);
+      let port = "";
+      try {
+        port = new URL(redirectUri).port;
+      } catch {
+        port = "";
+      }
+      if (port !== "") {
+        err(
+          io,
+          `If this browser is on another machine, forward the loopback port first: ssh -L ${port}:127.0.0.1:${port} <this-host>`,
+        );
+      }
+    }) as OnAuthorizeUrlPrinter;
+    printer.manualCallback = manualCallback;
+    printer.opener = opts.opener;
+    printer.onAuthorizeUrl = printer;
+    onAuthorizeUrl = printer;
+  }
+  const factoryOpts: LoginProviderFactoryOpts = {
+    manualCallback,
+    onAuthorizeUrl,
+    ...(opts.opener ? { opener: opts.opener } : {}),
+  };
   const factory =
     opts.providerFactory ??
-    ((serverUrl: string, cb: ((authorizeUrl: string) => Promise<string>) | undefined) =>
+    ((
+      serverUrl: string,
+      cb: ((authorizeUrl: string) => Promise<string>) | undefined,
+      onAuthorizeUrlArg?: OnAuthorizeUrlPrinter,
+      factoryOptsArg?: LoginProviderFactoryOpts,
+    ) =>
       new McpOAuthProvider({
         ctx,
         serverUrl,
         ...(opts.opener ? { opener: opts.opener } : {}),
         ...(cb ? { manualCallback: cb } : {}),
+        ...((factoryOptsArg?.onAuthorizeUrl ?? onAuthorizeUrlArg)
+          ? { onAuthorizeUrl: factoryOptsArg?.onAuthorizeUrl ?? onAuthorizeUrlArg }
+          : {}),
       }));
-  const provider = factory(url, manualCallback);
-  if (!opts.manual) {
+  const provider = factory(url, manualCallback, onAuthorizeUrl, factoryOpts);
+  if (headless) {
+    err(io, "Headless/SSH environment detected — no browser will be opened here.");
+    err(io, "Open the URL printed next on any device, then paste the redirect URL back here.");
+  } else if (!opts.manual) {
     err(io, `Opening browser to log in to "${serverId}"...`);
     err(io, `If no browser opens, re-run with: mcp2cli login ${serverId} --manual`);
   }

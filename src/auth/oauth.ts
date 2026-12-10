@@ -80,6 +80,13 @@ export interface McpOAuthOptions {
    * When set, no loopback listener is started. (CLI wiring is a follow-up.)
    */
   manualCallback?: (authorizeUrl: string) => Promise<string>;
+  /**
+   * Loopback mode only: called with the authorize URL and loopback redirect
+   * URI after the URL is built and before the browser opener runs, so the
+   * caller can print the URL (and a port-forward hint for SSH users).
+   * Printer errors are ignored; manual mode never triggers this.
+   */
+  onAuthorizeUrl?: (authorizeUrl: string, redirectUri: string) => void;
   /** When false, never start an interactive login; return undefined instead. */
   allowInteractive?: boolean;
   /** Loopback wait timeout in ms. Defaults to 5 minutes. */
@@ -871,6 +878,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
         ...(scopes ? { scopes } : {}),
       });
       await this.codeVerifierSave(verifier);
+      try {
+        this.opts.onAuthorizeUrl?.(String(authorizeUrl), redirectUri);
+      } catch {
+        // A printer failure must never break login.
+      }
       await this.opener(String(authorizeUrl));
       code = await listener.waitForCode(state);
     }
