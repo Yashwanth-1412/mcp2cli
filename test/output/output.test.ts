@@ -95,6 +95,64 @@ describe("applyFields", () => {
     expect(applyFields(rows, ["id"])).toEqual([{ id: 1 }, { id: 2 }]);
   });
 
+  it("projects nested arrays element-wise (threads.title)", () => {
+    const data = {
+      total: 2,
+      threads: [
+        { title: "A", status: "open", secret: 1 },
+        { title: "B", status: "closed", secret: 2 },
+      ],
+    };
+    expect(applyFields(data, ["threads.title", "threads.status"])).toEqual({
+      threads: [
+        { title: "A", status: "open" },
+        { title: "B", status: "closed" },
+      ],
+    });
+    expect(applyFields(data, ["total", "threads.title"])).toEqual({
+      total: 2,
+      threads: [{ title: "A" }, { title: "B" }],
+    });
+  });
+
+  it("still indexes a single array element numerically", () => {
+    const data = { threads: [{ title: "A" }, { title: "B" }] };
+    expect(applyFields(data, ["threads.0.title"])).toEqual({
+      threads: [{ title: "A" }],
+    });
+    expect(applyFields(data, ["threads.0.title", "threads.1.title"])).toEqual({
+      threads: [{ title: "A" }, { title: "B" }],
+    });
+  });
+
+  it("drops array elements with no match and keeps empty arrays", () => {
+    const data = {
+      threads: [{ title: "A" }, { status: "open" }],
+      empty: [] as unknown[],
+    };
+    expect(applyFields(data, ["threads.title", "empty.title"])).toEqual({
+      threads: [{ title: "A" }],
+      empty: [],
+    });
+  });
+
+  it("projects arrays nested inside array elements", () => {
+    const data = {
+      groups: [
+        { items: [{ name: "x", secret: 1 }, { name: "y", secret: 2 }] },
+        { items: [{ name: "z", secret: 3 }] },
+      ],
+    };
+    expect(applyFields(data, ["groups.items.name"])).toEqual({
+      groups: [{ items: [{ name: "x" }, { name: "y" }] }, { items: [{ name: "z" }] }],
+    });
+  });
+
+  it("keeps a whole array field when the path ends at it", () => {
+    const data = { threads: [{ title: "A" }], total: 1 };
+    expect(applyFields(data, ["threads"])).toEqual({ threads: [{ title: "A" }] });
+  });
+
   it("returns the value untouched when no fields are given", () => {
     expect(applyFields(value, [])).toBe(value);
   });

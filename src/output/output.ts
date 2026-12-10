@@ -145,81 +145,88 @@ export function parseKnownTextResult(toolName: string, value: unknown): unknown 
   return value;
 }
 
-function getPath(
-  root: unknown,
-  path: string[],
-): { found: boolean; value?: unknown } {
-  let current: unknown = root;
-  for (const segment of path) {
-    if (Array.isArray(current)) {
-      const index = Number(segment);
-      if (!Number.isInteger(index) || index < 0 || index >= current.length) {
-        return { found: false };
-      }
-      current = current[index];
-    } else if (typeof current === "object" && current !== null) {
-      if (!Object.hasOwn(current, segment)) return { found: false };
-      current = (current as Record<string, unknown>)[segment];
-    } else {
-      return { found: false };
-    }
-  }
-  return { found: true, value: current };
-}
-
-function setPath(
-  root: Record<string, unknown>,
-  path: string[],
+/**
+ * Recursively project `value` by dotted paths. Arrays traversed by a
+ * non-numeric segment project element-wise: the remaining path applies to
+ * each element (elements where nothing matches are dropped), so
+ * `threads.title` over `{threads: [{title}, …]}` yields
+ * `{threads: [{title}, …]}`. When every segment at an array level is
+ * numeric, it indexes a single element instead (`threads.0.title`).
+ * Returns `found: false` when no path matches anything.
+ */
+function projectByPaths(
   value: unknown,
-): void {
-  let current: Record<string, unknown> | unknown[] = root;
-  for (let i = 0; i < path.length - 1; i += 1) {
-    const segment = path[i];
-    const wantArray = /^\d+$/.test(path[i + 1]);
-    if (Array.isArray(current)) {
-      const index = Number(segment);
-      const next = current[index];
-      if (typeof next !== "object" || next === null) {
-        const fresh: Record<string, unknown> | unknown[] = wantArray ? [] : {};
-        current[index] = fresh;
-        current = fresh;
-      } else {
-        current = next as Record<string, unknown> | unknown[];
+  paths: string[][],
+): { found: boolean; value?: unknown } {
+  if (paths.some((path) => path.length === 0)) return { found: true, value };
+
+  if (Array.isArray(value)) {
+    if (paths.every((path) => /^\d+$/.test(path[0]!))) {
+      const byIndex = new Map<number, string[][]>();
+      for (const path of paths) {
+        const index = Number(path[0]);
+        const group = byIndex.get(index);
+        if (group) group.push(path.slice(1));
+        else byIndex.set(index, [path.slice(1)]);
       }
-    } else {
-      const next = current[segment];
-      if (typeof next !== "object" || next === null) {
-        const fresh: Record<string, unknown> | unknown[] = wantArray ? [] : {};
-        current[segment] = fresh;
-        current = fresh;
-      } else {
-        current = next as Record<string, unknown> | unknown[];
+      const out: unknown[] = [];
+      let any = false;
+      for (const [index, subPaths] of byIndex) {
+        if (index >= value.length) continue;
+        const hit = projectByPaths(value[index], subPaths);
+        if (hit.found) {
+          out[index] = hit.value;
+          any = true;
+        }
       }
+      return any ? { found: true, value: out } : { found: false };
+    }
+    const out: unknown[] = [];
+    for (const item of value) {
+      const hit = projectByPaths(item, paths);
+      if (hit.found) out.push(hit.value);
+    }
+    if (out.length > 0) return { found: true, value: out };
+    return value.length === 0 ? { found: true, value: out } : { found: false };
+  }
+
+  if (typeof value !== "object" || value === null) return { found: false };
+  const record = value as Record<string, unknown>;
+  const groups = new Map<string, string[][]>();
+  for (const path of paths) {
+    const head = path[0]!;
+    const group = groups.get(head);
+    if (group) group.push(path.slice(1));
+    else groups.set(head, [path.slice(1)]);
+  }
+  const out: Record<string, unknown> = {};
+  let any = false;
+  for (const [key, subPaths] of groups) {
+    if (!Object.hasOwn(record, key)) continue;
+    const hit = projectByPaths(record[key], subPaths);
+    if (hit.found) {
+      out[key] = hit.value;
+      any = true;
     }
   }
-  const last = path[path.length - 1];
-  if (Array.isArray(current)) {
-    current[Number(last)] = value;
-  } else {
-    current[last] = value;
-  }
+  return any ? { found: true, value: out } : { found: false };
 }
 
 function projectValue(value: unknown, fields: string[]): unknown {
   if (typeof value !== "object" || value === null) return value;
-  const out: Record<string, unknown> = {};
-  for (const field of fields) {
-    const path = field.split(".").filter((part) => part.length > 0);
-    if (path.length === 0) continue;
-    const hit = getPath(value, path);
-    if (hit.found) setPath(out, path, hit.value);
-  }
-  return out;
+  const paths = fields
+    .map((field) => field.split(".").filter((part) => part.length > 0))
+    .filter((path) => path.length > 0);
+  if (paths.length === 0) return {};
+  const hit = projectByPaths(value, paths);
+  return hit.found ? hit.value : {};
 }
 
 /**
  * Project objects (or each element of an array) down to the given dotted
- * field paths (e.g. `["a.b", "id"]`). Missing paths are omitted. Primitives
+ * field paths (e.g. `["a.b", "id"]`). Nested arrays project element-wise
+ * (`threads.title` keeps every element's title); a numeric segment indexes
+ * one element (`threads.0.title`). Missing paths are omitted. Primitives
  * pass through untouched.
  */
 export function applyFields(value: unknown, fields: string[]): unknown {

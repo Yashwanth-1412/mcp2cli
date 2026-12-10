@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--fields` now projects nested arrays element-wise as documented
+  (`threads.title` keeps every element's title instead of silently
+  dropping the field); numeric segments still index a single element.
 - OAuth login is headless/SSH-friendly: print-and-paste completes from
   any device (auto-detected, OSC8-clickable URL, bare `code=…&state=…`
   pastes accepted), and loopback mode prints the authorize URL with an
