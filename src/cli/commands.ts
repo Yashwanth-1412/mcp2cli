@@ -499,6 +499,12 @@ export interface AddOptions {
   linkSkills?: boolean;
   /** Per-server backend override: true force daemon, false force direct spawn. */
   daemon?: boolean;
+  /**
+   * Test seam forwarded to the interactive login an `--oauth` add runs
+   * itself on a TTY (one-shot save → login → re-probe). Production callers
+   * omit it; `runLogin` then builds the real provider.
+   */
+  loginOptions?: LoginOptions;
 }
 
 /**
@@ -636,7 +642,11 @@ function parseEnvEntry(raw: string): [string, string] {
  * Manually add a server that exists in no harness config. Exactly one of
  * `--url`, `--stdio` or `--command` is required. The registry id is
  * `slugify(name)`; conflicts are resolved before any probe, and a failed
- * probe saves nothing (unless `--no-probe`).
+ * probe saves nothing (unless `--no-probe`). Exception: `--oauth` with no
+ * usable stored token — the deliberately non-interactive probe could only
+ * ever 401, and `login` requires a saved entry — saves first, then logs in
+ * interactively on a TTY and re-probes in the same invocation; off a TTY it
+ * saves without probing and prints the `login` + `update` follow-ups.
  *
  * Manual add is explicit user intent: no project-approval gate applies
  * (unlike `init`, which prompts before probing project-scope servers).
@@ -755,9 +765,56 @@ export async function runAdd(
     );
   }
 
+  // `--oauth` with no usable stored token cannot pass the pre-save probe
+  // (the probe resolver is deliberately non-interactive, so it gets a 401),
+  // and `login` requires the server to already be in the registry — a
+  // chicken-and-egg dead-end. Break it by saving first, then logging in
+  // interactively on a TTY and re-probing with the stored token; off a TTY
+  // (scripts/headless) save without probing and print the follow-ups.
+  const serverUrl = opts.url;
+  const needsOAuthLogin =
+    oauth === true &&
+    serverUrl !== undefined &&
+    !opts.noProbe &&
+    !(await storedStatus(ctx, serverUrl)).loggedIn;
+
   let tools: ToolDef[];
+  let loginPending = false;
   if (opts.noProbe) {
     tools = [];
+  } else if (needsOAuthLogin) {
+    if (getServer(registry, id)) {
+      // --force replace: drop stale skill files (rewritten just below).
+      removeSkillFiles(ctx, id);
+    }
+    convertAndStore(ctx, io, def, [], { linkSkills: opts.linkSkills });
+    if (isInteractive(io, ctx)) {
+      const loginCode = await runLogin(ctx, io, id, opts.loginOptions ?? {});
+      if (loginCode !== 0) {
+        err(
+          io,
+          `mcp2cli: saved server "${id}" but OAuth login did not complete; ` +
+            `retry with: mcp2cli login ${id} && mcp2cli update ${id}`,
+        );
+        return 1;
+      }
+      const backend = createBackend(ctx, def);
+      try {
+        tools = await backend.listTools(expandedResolvedServer(ctx, def));
+      } catch (error) {
+        err(
+          io,
+          `mcp2cli: logged in to "${id}" but cannot reach server "${id}": ${shortError(error)}; ` +
+            `retry with: mcp2cli update ${id}`,
+        );
+        return 1;
+      } finally {
+        await backend.dispose();
+      }
+    } else {
+      tools = [];
+      loginPending = true;
+    }
   } else {
     const backend = createBackend(ctx, def);
     try {
@@ -770,7 +827,7 @@ export async function runAdd(
     }
   }
 
-  if (getServer(registry, id)) {
+  if (getServer(loadRegistry(ctx), id)) {
     // --force replace: drop stale skill files so removed tools leave no
     // orphaned reference pages behind.
     removeSkillFiles(ctx, id);
@@ -786,9 +843,22 @@ export async function runAdd(
   }
   out(io, "");
   out(io, "Next steps:");
-  out(io, `  mcp2cli ${id} --list`);
-  if (tools.length > 0) {
-    out(io, `  mcp2cli ${id} ${tools[0]!.name} --help`);
+  if (oauth === true && (opts.noProbe || loginPending)) {
+    // Saved but not logged in / not probed: name the exact follow-ups
+    // instead of a bare `--list` that misleadingly shows 0 tools.
+    out(io, `  mcp2cli login ${id}`);
+    out(io, `  mcp2cli update ${id}`);
+    out(io, `  mcp2cli ${id} --list`);
+    err(
+      io,
+      `hint: "${id}" requires OAuth login before its tools can be listed; ` +
+        `the tool list stays empty until "mcp2cli update ${id}" caches them with the stored token.`,
+    );
+  } else {
+    out(io, `  mcp2cli ${id} --list`);
+    if (tools.length > 0) {
+      out(io, `  mcp2cli ${id} ${tools[0]!.name} --help`);
+    }
   }
   out(io, `  Skills written to ${skillsStoreDir(ctx)}/${id}/ (+ agent copy at .agents/skills/${skillInstallName(id)}/)`);
   return 0;

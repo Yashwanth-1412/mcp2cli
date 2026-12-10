@@ -1,8 +1,14 @@
-import { mkdtempSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import express from "express";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { main } from "../../src/cli/main.js";
+import { runAdd, type LoginOptions } from "../../src/cli/commands.js";
+import { createFixtureServer } from "../fixtures/server.js";
+import { oauthDirFor, type McpOAuthProvider } from "../../src/auth/oauth.js";
+import { loadSchemaCache } from "../../src/schema/cache.js";
 import type { CliIo } from "../../src/cli/io.js";
 import {
   registryPath,
@@ -57,6 +63,114 @@ function memIo(stdinText?: string): MemIo {
     outText: () => output,
     errText: () => errorOutput,
   };
+}
+
+const AUTH_TOKEN = "test-oauth-token";
+
+/** Scrub CI/SSH/TERM/DISPLAY signals so TTY + headless detection is deterministic. */
+function scrubbedCtx(ctx: FsContext): FsContext {
+  return {
+    ...ctx,
+    env: {
+      ...ctx.env,
+      CI: undefined,
+      MCP2CLI_NO_INTERACTIVE: undefined,
+      SSH_CONNECTION: undefined,
+      SSH_TTY: undefined,
+      TERM: "xterm-256color",
+      DISPLAY: ":0",
+    },
+  };
+}
+
+/** Persist a valid stored token set for `url` (the shape `loadTokens` reads). */
+function writeTokens(ctx: FsContext, url: string): void {
+  const dir = oauthDirFor(ctx, url);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "tokens.json"),
+    `${JSON.stringify({
+      access_token: AUTH_TOKEN,
+      token_type: "Bearer",
+      scope: "read",
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    })}\n`,
+  );
+}
+
+/**
+ * In-process Streamable-HTTP MCP fixture (stateless) that 401s unless the
+ * request carries `Authorization: Bearer <AUTH_TOKEN>`; serves the stdio
+ * fixture's tools once authenticated.
+ */
+async function startAuthedHttpFixture(): Promise<{
+  url: string;
+  authedRequests(): number;
+  close(): Promise<void>;
+}> {
+  const app = express();
+  app.use(express.json());
+  let authed = 0;
+  app.post("/mcp", async (req, res) => {
+    if (req.headers.authorization !== `Bearer ${AUTH_TOKEN}`) {
+      res
+        .status(401)
+        .set(
+          "WWW-Authenticate",
+          'Bearer resource_metadata="http://127.0.0.1/.well-known/oauth-protected-resource/mcp"',
+        )
+        .json({ error: "unauthorized" });
+      return;
+    }
+    authed += 1;
+    const server = createFixtureServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+    res.on("close", () => {
+      void transport.close();
+      void server.close();
+    });
+  });
+  const httpServer = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const srv = app.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+  const address = httpServer.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("authed HTTP fixture has no port");
+  }
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    authedRequests: () => authed,
+    close: () =>
+      new Promise<void>((resolve) => {
+        httpServer.closeAllConnections?.();
+        httpServer.close(() => resolve());
+      }),
+  };
+}
+
+/** Fake OAuth provider whose login persists a valid token (or throws). */
+function fakeLoginProvider(
+  ctx: FsContext,
+  url: string,
+  opts: { fail?: boolean } = {},
+): McpOAuthProvider {
+  return {
+    login: async () => {
+      if (opts.fail) throw new Error("user cancelled the login");
+      writeTokens(ctx, url);
+      return { access_token: AUTH_TOKEN };
+    },
+    status: async () => ({
+      loggedIn: true,
+      scopes: ["read"],
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }),
+  } as unknown as McpOAuthProvider;
 }
 
 describe("mcp2cli add (manual servers)", () => {
@@ -316,6 +430,140 @@ describe("mcp2cli add (manual servers)", () => {
     expect(existsSync(schemaCachePath(ctx, "dead"))).toBe(false);
     expect(existsSync(join(skillsStoreDir(ctx), "dead"))).toBe(false);
   });
+
+  it("--oauth add off-TTY with no stored token saves without probing and prints login+update follow-ups", async () => {
+    const { ctx } = makeCtx();
+    const io = memIo();
+    // Port 1 is unreachable, but off-TTY --oauth must not dead-end on the
+    // pre-save probe: it saves the entry and names the follow-up commands.
+    const code = await main(
+      ["node", "mcp2cli", "add", "web", "--url", "http://127.0.0.1:1/mcp", "--oauth"],
+      ctx,
+      io,
+    );
+    expect(code).toBe(0);
+    const def = loadRegistry(ctx).servers.find((server) => server.id === "web")!;
+    expect(def.oauth).toBe(true);
+    expect(loadSchemaCache(ctx, "web")?.tools).toEqual([]);
+    expect(io.outText()).toContain("mcp2cli login web");
+    expect(io.outText()).toContain("mcp2cli update web");
+    expect(io.errText()).toMatch(/hint:/);
+    expect(`${io.outText()}${io.errText()}`).toMatch(/stays empty until/);
+  });
+
+  it("--no-probe --oauth add next steps include login and update", async () => {
+    const { ctx } = makeCtx();
+    const io = memIo();
+    expect(
+      await main(
+        [
+          "node",
+          "mcp2cli",
+          "add",
+          "web",
+          "--url",
+          "http://127.0.0.1:1/mcp",
+          "--oauth",
+          "--no-probe",
+        ],
+        ctx,
+        io,
+      ),
+    ).toBe(0);
+    expect(io.outText()).toContain("mcp2cli login web");
+    expect(io.outText()).toContain("mcp2cli update web");
+    expect(`${io.outText()}${io.errText()}`).toMatch(/stays empty until/);
+    expect(loadSchemaCache(ctx, "web")?.tools).toEqual([]);
+  });
+
+  it(
+    "TTY --oauth add with no stored token logs in, re-probes with the token, and caches tools in one invocation",
+    async () => {
+      const fixture = await startAuthedHttpFixture();
+      try {
+        const { ctx } = makeCtx();
+        const tctx = scrubbedCtx(ctx);
+        let loginCalls = 0;
+        const io = memIo();
+        io.isTTY = true;
+        const loginOptions: LoginOptions = {
+          providerFactory: () => {
+            loginCalls += 1;
+            return fakeLoginProvider(tctx, fixture.url);
+          },
+        };
+        const code = await runAdd(tctx, io, "web", {
+          url: fixture.url,
+          oauth: true,
+          loginOptions,
+        });
+        expect(code).toBe(0);
+        expect(loginCalls).toBe(1);
+        expect(fixture.authedRequests()).toBeGreaterThan(0);
+        expect(loadRegistry(tctx).servers.find((server) => server.id === "web")?.oauth).toBe(true);
+        const toolNames = (loadSchemaCache(tctx, "web")?.tools ?? []).map((tool) => tool.name);
+        expect(toolNames).toContain("echo_text");
+        expect(io.outText()).toContain('Logged in to "web"');
+        expect(io.outText()).toContain("mcp2cli web --list");
+        expect(io.outText()).not.toContain("mcp2cli login web");
+      } finally {
+        await fixture.close();
+      }
+    },
+    60_000,
+  );
+
+  it("TTY --oauth add keeps the saved entry and prints the login+update retry when login fails", async () => {
+    const { ctx } = makeCtx();
+    const tctx = scrubbedCtx(ctx);
+    const io = memIo();
+    io.isTTY = true;
+    const url = "http://127.0.0.1:1/mcp";
+    const code = await runAdd(tctx, io, "web", {
+      url,
+      oauth: true,
+      loginOptions: {
+        providerFactory: () => fakeLoginProvider(tctx, url, { fail: true }),
+      },
+    });
+    expect(code).toBe(1);
+    expect(loadRegistry(tctx).servers.find((server) => server.id === "web")?.oauth).toBe(true);
+    const combined = `${io.outText()}${io.errText()}`;
+    expect(combined).toContain("mcp2cli login web");
+    expect(combined).toContain("mcp2cli update web");
+  });
+
+  it(
+    "--oauth add with a valid stored token probes directly without logging in",
+    async () => {
+      const fixture = await startAuthedHttpFixture();
+      try {
+        const { ctx } = makeCtx();
+        const tctx = scrubbedCtx(ctx);
+        writeTokens(tctx, fixture.url);
+        let loginCalls = 0;
+        const io = memIo();
+        const code = await runAdd(tctx, io, "web", {
+          url: fixture.url,
+          oauth: true,
+          loginOptions: {
+            providerFactory: () => {
+              loginCalls += 1;
+              throw new Error("login must not run when a valid token is stored");
+            },
+          },
+        });
+        expect(code).toBe(0);
+        expect(loginCalls).toBe(0);
+        expect(fixture.authedRequests()).toBeGreaterThan(0);
+        const toolNames = (loadSchemaCache(tctx, "web")?.tools ?? []).map((tool) => tool.name);
+        expect(toolNames).toContain("echo_text");
+      } finally {
+        await fixture.close();
+      }
+    },
+    60_000,
+  );
 
   it("resolver returns {} for http without oauth flag/env — no network", async () => {
     const { ctx } = makeCtx();
