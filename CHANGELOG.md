@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Standalone binaries (macOS/Linux arm64+x64, Windows x64) published to
+  GitHub Releases on tag with `checksums.txt`, plus a POSIX `install.sh`
+  (`curl -fsSL …/install.sh | sh`) that verifies and installs to
+  `~/.local/bin` — no Node.js required. Build locally with
+  `npm run build:binary`.
 - `mcp2cli mute <server>` / `unmute <server>` / `muted`: disable a server's raw
   MCP entry in its harness config(s) — natively (`enabled = false`) for
   OpenCode/Codex, by removing the entry for Claude Code/Cursor — so the harness

@@ -2,7 +2,9 @@
 import { Command, Help } from "commander";
 import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { DAEMON_SELF_ARG, isCompiledBinary } from "../core/compiled.js";
 import { defaultFsContext } from "../core/paths.js";
+import { runDaemonMain } from "../daemon/server.js";
 import type { FsContext } from "../core/types.js";
 import { getServer, loadRegistry } from "../registry/registry.js";
 import { loadSchemaCache } from "../schema/cache.js";
@@ -51,6 +53,11 @@ import { fuzzySuggestions, runServerLevel, runToolCall } from "./toolcall.js";
  * id, static top-level commands (commander) handle it.
  */
 const VERSION = (() => {
+  // Bun --compile embeds the release version at build time (see
+  // scripts/build-binary.mjs); a standalone binary has no package.json
+  // next to its bundled modules to read at runtime.
+  const embedded = process.env.MCP2CLI_EMBEDDED_VERSION;
+  if (typeof embedded === "string" && embedded !== "") return embedded;
   try {
     const pkg = JSON.parse(
       readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
@@ -174,7 +181,7 @@ export function buildProgram(
     .name("mcp2cli")
     .description(
       "Convert MCP servers you already have configured into pipe-friendly " +
-        "CLIs and agent skills — zero context tax, zero config rewrites.",
+        "CLIs and agent skills — zero context tax; harness configs stay read-only unless you mute.",
     )
     .version(VERSION)
     .configureOutput({
@@ -882,25 +889,38 @@ function commanderErrorToExit(
 // (~/.local/share/mise/.../bin/mcp2cli -> .../dist/cli/main.js) or the
 // ~/.local/bin shim, argv[1] is the symlink path while import.meta.url is
 // the resolved target — a plain string compare silently never runs main.
-const invokedAsMain = ((): boolean => {
-  const entry = process.argv[1];
-  if (typeof entry !== "string" || entry === "") return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
-  } catch {
-    return import.meta.url === pathToFileURL(entry).href;
-  }
-})();
+const invokedAsMain =
+  isCompiledBinary() ||
+  ((): boolean => {
+    const entry = process.argv[1];
+    if (typeof entry !== "string" || entry === "") return false;
+    try {
+      return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+    } catch {
+      return import.meta.url === pathToFileURL(entry).href;
+    }
+  })();
 
 if (invokedAsMain) {
-  main()
-    .then((code) => {
-      process.exitCode = code;
-    })
-    .catch((error: unknown) => {
+  if (isCompiledBinary() && process.argv[2] === DAEMON_SELF_ARG) {
+    // Self-daemon: DaemonBackend spawns `process.execPath __daemon` when
+    // running from the compiled binary (there is no daemon entry file).
+    runDaemonMain().catch((error: unknown) => {
       process.stderr.write(
         `mcp2cli: ${error instanceof Error ? error.message : String(error)}\n`,
       );
       process.exitCode = 1;
     });
+  } else {
+    main()
+      .then((code) => {
+        process.exitCode = code;
+      })
+      .catch((error: unknown) => {
+        process.stderr.write(
+          `mcp2cli: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        process.exitCode = 1;
+      });
+  }
 }

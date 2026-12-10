@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createOAuthHeaderResolver } from "../auth/oauth.js";
 import { DaemonBackend } from "../client/daemonBackend.js";
+import { isCompiledBinary } from "../core/compiled.js";
 import { DirectSpawnBackend, resolveTimeoutMs } from "../client/directSpawn.js";
 import type { ExecutionBackend, FsContext } from "../core/types.js";
 
@@ -42,12 +43,19 @@ export function daemonEnabled(ctx: FsContext, server?: ServerLike): boolean {
   return daemonMode(ctx, server) !== "off";
 }
 
-/** Path of the spawnable daemon entry (built JS next to this module). */
+/**
+ * Path of the spawnable daemon entry (built JS next to this module).
+ *
+ * The `MCP2CLI_DAEMON_ENTRY` env override wins when set. In a Bun-compiled
+ * standalone binary there is no entry file, so this returns `''` — the
+ * self-spawn sentinel (DaemonBackend re-invokes the binary itself).
+ */
 export function daemonEntryPath(ctx: FsContext): string {
-  return (
-    ctx.env.MCP2CLI_DAEMON_ENTRY ??
-    fileURLToPath(new URL("../daemon/server.js", import.meta.url))
-  );
+  if (ctx.env.MCP2CLI_DAEMON_ENTRY !== undefined) {
+    return ctx.env.MCP2CLI_DAEMON_ENTRY;
+  }
+  if (isCompiledBinary()) return "";
+  return fileURLToPath(new URL("../daemon/server.js", import.meta.url));
 }
 
 /** The backend kind that would actually serve a call for this server. */
@@ -58,7 +66,10 @@ export function backendKind(ctx: FsContext, server?: ServerLike): BackendKind {
   // auto: daemon only when its entry file exists (built install). Under
   // tsx source runs the entry is server.ts, so we fall back to direct
   // spawn immediately instead of paying a spawn-timeout per operation.
-  return existsSync(daemonEntryPath(ctx)) ? "daemon" : "direct";
+  // A compiled binary has no entry file but self-spawns as the daemon.
+  const entry = daemonEntryPath(ctx);
+  if (entry === "" && isCompiledBinary()) return "daemon";
+  return existsSync(entry) ? "daemon" : "direct";
 }
 
 export function createBackend(ctx: FsContext, server?: ServerLike): ExecutionBackend {

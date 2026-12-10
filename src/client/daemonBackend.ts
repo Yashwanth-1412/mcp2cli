@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createOAuthHeaderResolver } from "../auth/oauth.js";
+import { DAEMON_SELF_ARG, isCompiledBinary } from "../core/compiled.js";
 import { cacheDir } from "../core/paths.js";
 import type {
   CallResult,
@@ -86,7 +87,8 @@ export interface DaemonBackendOptions {
   /**
    * Daemon entry file spawned with `process.execPath`. Defaults to
    * `../daemon/server.js` relative to this module (correct for the built
-   * `dist/` layout).
+   * `dist/` layout). In a Bun-compiled binary the default is `''`, the
+   * self-spawn sentinel: the binary is re-invoked with `DAEMON_SELF_ARG`.
    */
   daemonEntry?: string;
   /** Per-request timeout in ms. Default 30s. */
@@ -104,6 +106,9 @@ export interface DaemonBackendOptions {
 
 /** Default daemon entry for the built layout (`dist/client/` sibling). */
 function defaultDaemonEntry(): string {
+  // Compiled binary: `''` is the self-spawn sentinel (the binary re-invokes
+  // itself with DAEMON_SELF_ARG); there is no sibling entry file.
+  if (isCompiledBinary()) return "";
   try {
     return fileURLToPath(new URL("../daemon/server.js", import.meta.url));
   } catch {
@@ -421,7 +426,7 @@ export class DaemonBackend implements ExecutionBackend {
   }
 
   private spawnDaemonProcess(): void {
-    if (!this.daemonEntry) {
+    if (!this.daemonEntry && !isCompiledBinary()) {
       throw new DaemonUnavailableError(
         "mcp2cli: daemon: no daemon entry configured",
       );
@@ -430,7 +435,8 @@ export class DaemonBackend implements ExecutionBackend {
     // derives its socket/token paths from the environment, so pin the cache
     // dir explicitly — `ctx` may differ from the process environment (tests).
     try {
-      const child = spawn(process.execPath, [this.daemonEntry], {
+      const args = this.daemonEntry === "" ? [DAEMON_SELF_ARG] : [this.daemonEntry];
+      const child = spawn(process.execPath, args, {
         detached: true,
         stdio: "ignore",
         // Propagate injected ctx env (e.g. MCP2CLI_OAUTH) so the daemon

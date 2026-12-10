@@ -14,14 +14,41 @@ into every prompt.
 
 MCP stays the backend protocol. The CLI is the agent-facing surface.
 
-> **Status:** pre-1.0 (v0.1 in development). The command surface below is the
-> contract this repository builds against; see [docs/PLAN.md](docs/PLAN.md) for
-> what has landed and what comes next.
+> **Status:** pre-1.0. Latest release: 0.1.0; newer features below are on
+> `main` and land in the next release. See [docs/PLAN.md](docs/PLAN.md) for
+> design decisions and [CHANGELOG.md](CHANGELOG.md) for what has landed.
+
+## Installation
+
+**Standalone binary (no Node.js required):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Yashwanth-1412/mcp2cli/main/install.sh | sh
+```
+
+The script detects your OS/architecture (macOS/Linux, arm64/x64), downloads
+the matching binary from [GitHub Releases](https://github.com/Yashwanth-1412/mcp2cli/releases)
+with checksum verification, and installs it to `~/.local/bin/mcp2cli`
+(override with `MCP2CLI_INSTALL_DIR` or `--install-dir`; pin a version with
+`MCP2CLI_VERSION` or `--version`). Windows: download `mcp2cli-windows-x64.exe`
+from the release page, or use the npm path below.
+
+**Via npm (needs Node.js ≥ 20):**
+
+```bash
+npm install -g mcp2cli
+```
+
+**No install (one-off):**
+
+```bash
+npx mcp2cli init
+```
 
 ## Quickstart
 
 ```bash
-npx mcp2cli init
+mcp2cli init
 mcp2cli gitlab list_merge_requests --project-id 123 | jq -r '.[].title'
 mcp2cli stats
 ```
@@ -32,7 +59,8 @@ mcp2cli stats
 3. `stats` shows which servers and tools you actually use, from a log stored
    only on this machine.
 
-Node.js ≥ 20. No account, no API key, no AI call.
+No account, no API key, no AI call. The binary needs no runtime; npm/npx
+paths need Node.js ≥ 20.
 
 [Examples](docs/examples.md) · [Shell scripting](docs/shell-scripting.md) · [Design and roadmap](docs/PLAN.md) · [Development](docs/DEVELOPMENT.md)
 
@@ -193,14 +221,18 @@ Paths above are the macOS/Linux forms; the adapters use the platform
 equivalent elsewhere. `MCP2CLI_CONFIG_DIR` and `MCP2CLI_CACHE_DIR` override
 where mcp2cli keeps its own state.
 
-**What is never modified.** The harness configs are opened read-only. mcp2cli
-does not add, remove or rewrite server entries, does not disable servers, and
-does not convert a single line of your existing setup.
+**Read-only by default; mute is explicit opt-in.** Scanning, importing, and
+tool calls never modify your harness configs. The one exception is
+`mcp2cli mute <server>`, which disables a server's raw MCP entry in place
+(`enabled=false` or entry removal) so the harness stops loading its schemas
+into context — always with a byte-identical backup, restored by
+`mcp2cli unmute <server>`.
 
-**Rollback is lossless.** Everything mcp2cli creates lives in its own config and
-cache directories. `mcp2cli remove <server>` deletes one converted server;
-deleting those two directories removes all of it. There is nothing to restore
-in your harness configs.
+**Rollback is lossless.** Everything mcp2cli creates lives in its own config
+and cache directories (including mute backups). `mcp2cli remove <server>`
+deletes one converted server (unmuting it first); deleting those two
+directories removes all mcp2cli state — unmute first if you want muted
+entries restored.
 
 **Project configs need approval.** A project-scoped stdio server is a command
 in a cloned repository. The first execution of such a server requires explicit
@@ -253,9 +285,10 @@ output shape, and the tip that matters for that pattern.
 
 | Phase | Focus |
 | --- | --- |
-| **v0.1** thin core | Four adapters; import-by-reference and dedupe; stdio and streamable HTTP; schema compiler and cache with drift detection; static skills; `init/scan/list/doctor/stats/remove`; fixture CI on three OSes and Node 20/22. |
-| **v1.0** adoption | Auto-idle daemon; OAuth 2.1 PKCE; SSE fallback; full output shaping; auto-refresh on stale schema; alias shims; Homebrew; public benchmark. |
-| **v2.0** ecosystem | Opt-in, validated AI skill enrichment; adapter plugin API; reversible `mute`/`unmute` with backups. |
+| **v0.1** thin core (shipped) | Four adapters; import-by-reference and dedupe; stdio and streamable HTTP; schema compiler and cache with drift detection; static skills; `init/scan/list/doctor/stats/remove`; fixture CI on three OSes and Node 20/22. |
+| **Post-0.1** (on `main`, unreleased) | Auto-idle daemon; OAuth 2.1 PKCE incl. headless/SSH login; full output shaping; alias shims; reversible `mute`/`unmute` with backups + generated slash commands; TTY pickers with agent-safe explicit paths; standalone binaries + `install.sh`; shell-scripting recipes. |
+| **Next** | Homebrew formula; guided `add` wizard; progress streaming/NDJSON; per-server tool hiding; ad-hoc one-off calls; public benchmark results. |
+| **v2.0** ecosystem | Opt-in, validated AI skill enrichment; adapter plugin API. |
 
 Scope exclusions and exit criteria are in [docs/PLAN.md](docs/PLAN.md).
 

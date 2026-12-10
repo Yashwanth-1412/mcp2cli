@@ -34,6 +34,7 @@ import {
   makeSse,
   makeStreamable,
 } from "../client/httpTransport.js";
+import { isCompiledBinary } from "../core/compiled.js";
 import { cacheDir, defaultFsContext } from "../core/paths.js";
 import type {
   CallResult,
@@ -1375,7 +1376,10 @@ const invokedAsMain = ((): boolean => {
   }
 })();
 
-if (invokedAsMain) {
+// In a Bun-compiled binary every module shares one $bunfs URL/argv[1], so
+// invokedAsMain would be true for the CLI entry too; the compiled entry
+// dispatch (including __daemon self-invocation) lives in cli/main.ts.
+if (invokedAsMain && !isCompiledBinary()) {
   runDaemonMain().catch((err) => {
     console.error(err instanceof Error ? err.message : err);
     process.exit(1);

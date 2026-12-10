@@ -1,0 +1,104 @@
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build binaries and list assets without creating a GitHub Release"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm test
+
+      # Bun cross-compiles every target from ubuntu-latest, so one job
+      # builds all five assets. Only the linux-x64 asset runs on this
+      # host, so only it is smoke-tested below; the cross-compiled
+      # assets cannot execute here and are verified by checksum instead
+      # (see checksums.txt / install.sh).
+      - name: Build binaries
+        shell: bash
+        run: |
+          mkdir -p dist-bin
+          node scripts/build-binary.mjs --target bun-linux-x64    --outfile dist-bin/mcp2cli-linux-x64
+          node scripts/build-binary.mjs --target bun-linux-arm64  --outfile dist-bin/mcp2cli-linux-arm64
+          node scripts/build-binary.mjs --target bun-darwin-arm64 --outfile dist-bin/mcp2cli-darwin-arm64
+          node scripts/build-binary.mjs --target bun-darwin-x64   --outfile dist-bin/mcp2cli-darwin-x64
+          node scripts/build-binary.mjs --target bun-windows-x64  --outfile dist-bin/mcp2cli-windows-x64.exe
+
+      - name: Smoke test host-native binary
+        run: |
+          chmod +x dist-bin/mcp2cli-linux-x64
+          ./dist-bin/mcp2cli-linux-x64 --version
+
+      - name: List built assets
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: ls -lh dist-bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-bin
+          path: dist-bin/*
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Tag pushes always release. A manual run only releases when it was
+    # dispatched from a tag ref without dry_run — dispatching from a
+    # branch would otherwise try to create a release tagged with the
+    # branch name.
+    if: github.ref_type == 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-bin
+          path: dist-bin
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          cd dist-bin
+          sha256sum \
+            mcp2cli-darwin-arm64 \
+            mcp2cli-darwin-x64 \
+            mcp2cli-linux-arm64 \
+            mcp2cli-linux-x64 \
+            mcp2cli-windows-x64.exe \
+            > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist-bin/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist-bin/* --generate-notes
+          fi
