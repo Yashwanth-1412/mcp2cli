@@ -146,9 +146,13 @@ describe("opencode adapter", () => {
   it("parses global config incl. JSONC, command arrays, remote, disabled", () => {
     const c = ctx();
     opencodeAdapter.candidatePaths(c);
-    expect(opencodeGlobalPaths(c)[0]).toBe(
-      join(c.home, ".config", "opencode", "opencode.json"),
-    );
+    // Global base is %APPDATA% on win32, $XDG_CONFIG_HOME/~/.config elsewhere
+    // (ctx env is empty here, so the fallbacks apply).
+    const globalConfig =
+      c.platform === "win32"
+        ? join(c.home, "AppData", "Roaming", "opencode", "opencode.json")
+        : join(c.home, ".config", "opencode", "opencode.json");
+    expect(opencodeGlobalPaths(c)[0]).toBe(globalConfig);
     const content = `{
       // comment
       "mcp": {
@@ -160,10 +164,7 @@ describe("opencode adapter", () => {
         "remote1": { "type": "remote", "url": "https://example.com/mcp", "enabled": false },
       },
     }`;
-    const servers = opencodeAdapter.parse(
-      join(c.home, ".config", "opencode", "opencode.json"),
-      content,
-    );
+    const servers = opencodeAdapter.parse(globalConfig, content);
     expect(servers.map((s) => s.name)).toEqual(["local1", "remote1"]);
     expect(servers[0]!.transport).toMatchObject({
       kind: "stdio",

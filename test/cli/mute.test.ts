@@ -758,9 +758,12 @@ describe("mute seams (P0-1 fallback, P0-2 permissions, P0-3a manifest-only unmut
     const dir = join(cacheDir(ctx), "muted", "fixture");
     const backupName = readdirSync(dir).find((name) => name.startsWith("original-"));
     expect(backupName).toBeDefined();
-    expect(statSync(join(dir, backupName!)).mode & 0o777).toBe(0o600);
-    expect(statSync(join(dir, "manifest.json")).mode & 0o777).toBe(0o600);
-    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    // POSIX mode bits are not honored on Windows (files report 0666-ish).
+    if (process.platform !== "win32") {
+      expect(statSync(join(dir, backupName!)).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, "manifest.json")).mode & 0o777).toBe(0o600);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+    }
   });
 
   it("P0-3a: unmute restores from the manifest alone after the registry entry is removed", async () => {

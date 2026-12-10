@@ -9,12 +9,19 @@ import type { FsContext } from "../../src/core/types.js";
 
 const FIXTURE_SCRIPT = join(process.cwd(), "test", "fixtures", "server.ts");
 
-function makeCtx(): { ctx: FsContext; tmp: string } {
+function makeCtx(): { ctx: FsContext; tmp: string; opencodeBase: string } {
   const tmp = mkdtempSync(join(tmpdir(), "mcp2cli-skilllinks-test-"));
   const home = join(tmp, "home");
   const cwd = join(tmp, "work");
   mkdirSync(home, { recursive: true });
   mkdirSync(cwd, { recursive: true });
+  // The OpenCode config base is platform/env dependent (APPDATA on win32,
+  // XDG_CONFIG_HOME elsewhere); pin both into the temp home so an inherited
+  // runner env (e.g. ubuntu CI's XDG_CONFIG_HOME) cannot leak in.
+  const isWin = process.platform === "win32";
+  const opencodeBase = isWin
+    ? join(home, "AppData", "Roaming", "opencode")
+    : join(home, ".config", "opencode");
   // Global Claude config pointing at the fixture server + an OpenCode home,
   // so skill-link targets include both .agents/skills and opencode/skills.
   writeFileSync(
@@ -26,18 +33,21 @@ function makeCtx(): { ctx: FsContext; tmp: string } {
     }),
     "utf8",
   );
-  mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+  mkdirSync(opencodeBase, { recursive: true });
   const ctx: FsContext = {
     home,
     cwd,
     platform: process.platform,
     env: {
       ...process.env,
+      ...(isWin
+        ? { APPDATA: join(home, "AppData", "Roaming") }
+        : { XDG_CONFIG_HOME: join(home, ".config") }),
       MCP2CLI_CONFIG_DIR: join(tmp, "config"),
       MCP2CLI_CACHE_DIR: join(tmp, "cache"),
     },
   };
-  return { ctx, tmp };
+  return { ctx, tmp, opencodeBase };
 }
 
 function memIo(): CliIo & { outText(): string; errText(): string } {
@@ -60,16 +70,9 @@ describe("auto skill linking (init / remove)", () => {
   it(
     "init links skills into detected harness dirs; remove unlinks them",
     async () => {
-      const { ctx } = makeCtx();
+      const { ctx, opencodeBase } = makeCtx();
       const agentsDest = join(ctx.home, ".agents", "skills", "mcp2cli-fixture", "SKILL.md");
-      const opencodeDest = join(
-        ctx.home,
-        ".config",
-        "opencode",
-        "skills",
-        "mcp2cli-fixture",
-        "SKILL.md",
-      );
+      const opencodeDest = join(opencodeBase, "skills", "mcp2cli-fixture", "SKILL.md");
 
       const ioInit = memIo();
       expect(await main(["node", "mcp2cli", "init"], ctx, ioInit)).toBe(0);

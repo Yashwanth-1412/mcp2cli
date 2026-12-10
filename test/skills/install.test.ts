@@ -26,6 +26,13 @@ function makeCtx(): { ctx: FsContext; tmp: string } {
   return { ctx, tmp };
 }
 
+/** OpenCode config base the product scans (APPDATA on win32, ~/.config elsewhere). */
+function opencodeBaseDir(ctx: FsContext): string {
+  return ctx.platform === "win32"
+    ? join(ctx.home, "AppData", "Roaming", "opencode")
+    : join(ctx.home, ".config", "opencode");
+}
+
 function seedCanonical(ctx: FsContext, id = "fixture"): string {
   const dir = join(skillsStoreDir(ctx), id);
   mkdirSync(dir, { recursive: true });
@@ -38,7 +45,7 @@ describe("skillLinkTargets", () => {
     const { ctx } = makeCtx();
     expect(skillLinkTargets(ctx).map((t) => t.label)).toEqual([".agents/skills"]);
 
-    mkdirSync(join(ctx.home, ".config", "opencode"), { recursive: true });
+    mkdirSync(opencodeBaseDir(ctx), { recursive: true });
     mkdirSync(join(ctx.home, ".claude"), { recursive: true });
     const labels = skillLinkTargets(ctx).map((t) => t.label);
     expect(labels).toContain("opencode/skills");
@@ -88,11 +95,11 @@ describe("installServerSkill", () => {
   it("removes only its own links, leaving the canonical skill in place", () => {
     const { ctx } = makeCtx();
     const canonical = seedCanonical(ctx);
-    mkdirSync(join(ctx.home, ".config", "opencode"), { recursive: true });
+    mkdirSync(opencodeBaseDir(ctx), { recursive: true });
     installServerSkill(ctx, "fixture");
 
     const destAgents = join(ctx.home, ".agents", "skills", "mcp2cli-fixture");
-    const destOpencode = join(ctx.home, ".config", "opencode", "skills", "mcp2cli-fixture");
+    const destOpencode = join(opencodeBaseDir(ctx), "skills", "mcp2cli-fixture");
     expect(existsSync(join(destAgents, "SKILL.md"))).toBe(true);
     expect(existsSync(join(destOpencode, "SKILL.md"))).toBe(true);
 
